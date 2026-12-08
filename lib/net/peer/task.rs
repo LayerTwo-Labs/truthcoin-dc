@@ -1212,6 +1212,24 @@ mod tests {
         Ok(())
     }
 
+    /// A peer older than the consensus floor is refused, a newer one is not.
+    #[test]
+    fn old_peer_version_refused() {
+        use super::{MIN_PEER_VERSION, check_peer_version};
+        use crate::net::peer::error::Error;
+
+        let older = Version {
+            major: 0,
+            minor: 20,
+            patch: 9,
+        };
+        assert!(matches!(
+            check_peer_version(older),
+            Err(Error::IncompatibleVersion { version }) if version == older
+        ));
+        assert!(check_peer_version(MIN_PEER_VERSION).is_ok());
+    }
+
     /// Delayed messages for removed peer states do not stop the connection.
     #[test]
     fn stale_peer_state_messages() -> anyhow::Result<()> {
