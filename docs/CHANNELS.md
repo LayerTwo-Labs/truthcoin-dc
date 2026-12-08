@@ -4,7 +4,7 @@ This page is for someone running a node and wallet who wants to move shares with
 against the market maker. It covers what the three features do, how to use them from the CLI,
 and the rules a wallet must keep to so its user cannot lose a channel.
 
-Version 0.22 is a chain reset. Blocks from an earlier chain do not decode, and a datadir from
+Version 1.0.0 is a chain reset. Blocks from an earlier chain do not decode, and a datadir from
 an earlier version is refused with a message to clear it.
 
 ## The step fee

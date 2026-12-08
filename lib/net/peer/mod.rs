@@ -80,11 +80,11 @@ pub struct PeerState {
 }
 
 /// Oldest peer version that follows the same consensus rules as this node.
-/// 0.22.0 changed consensus (the step fee, `SendShares` and channels) and
+/// 1.0.0 changed consensus (the step fee, `SendShares` and channels) and
 /// started a new chain, so chains from older peers do not validate.
 pub const MIN_PEER_VERSION: Version = Version {
-    major: 0,
-    minor: 22,
+    major: 1,
+    minor: 0,
     patch: 0,
 };
 

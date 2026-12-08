@@ -538,8 +538,8 @@ impl Wallet {
             Some(db_version)
                 if db_version
                     < Version {
-                        major: 0,
-                        minor: 22,
+                        major: 1,
+                        minor: 0,
                         patch: 0,
                     } =>
             {
