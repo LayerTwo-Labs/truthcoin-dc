@@ -816,6 +816,17 @@ impl App {
         Ok(())
     }
 
+    /// Sign and send a close this wallet built
+    pub fn send_channel_tx(
+        &self,
+        built: ChannelTx,
+        channel_id: ChannelId,
+        closer: Address,
+    ) -> Result<(), Error> {
+        send_channel_tx(&self.node, &self.wallet, built, channel_id, closer)?;
+        self.update()
+    }
+
     pub fn sign_and_send(&self, tx: Transaction) -> Result<(), Error> {
         let authorized_transaction = self.wallet.authorize(rand::rng(), tx)?;
         self.submit_transaction(authorized_transaction)

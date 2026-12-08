@@ -23,22 +23,38 @@ use truthcoin_dc::{
         trading,
     },
     node::Node,
-    state::period_to_name,
+    state::{
+        MarketState,
+        channels::{self, Channel},
+        period_to_name,
+    },
     types::{
         Address, Authorization, AuthorizedTransaction, Block, BlockHash,
         BlockIndex, BlockIndexTx, EncryptionPubKey, M6id, MempoolTx, OfferId,
-        PointedOutput, ShareDelta, SpentOutput, Txid, VerifyingKey, Votecoin,
-        VotecoinOffer, WithdrawalBundle,
+        PointedOutput, ShareDelta, SpentOutput, TxData, Txid, VerifyingKey,
+        Votecoin, VotecoinOffer, WithdrawalBundle,
         authorization::{self, Dst, Signature},
+        channel::{
+            ChannelBalance, ChannelId, ChannelRecord, ChannelState,
+            ChannelTrade, SignedChannelState,
+        },
         net::{Peer, PeerAddress},
         transaction::SendShares,
         wallet::{Balance, TransferDests},
     },
     validation::DecisionValidator,
-    wallet::{CreateMarketInput, DecisionClaimInput},
+    wallet::{
+        self, CreateMarketInput, DecisionClaimInput,
+        channels::{CloseTerms, MarketTerms, OpeningTerms, Refusal},
+    },
 };
 use truthcoin_dc_app_rpc_api::{
     self as rpc_api,
+    channels::{
+        ChannelCloseRequest, ChannelOpenRequest, ChannelOpenResponse,
+        ChannelProposal, ChannelPunishRequest, ListedChannel, OwnChannel,
+        OwnChannels,
+    },
     markets::{
         ConsensusResults, CreateTradeRequest, CreateTradeResponse,
         DecisionFilter, DecisionListItem, DecisionState, DecisionSummary,
@@ -354,6 +370,35 @@ impl<const ENABLE_PRIVATE_API: bool> RpcServerImpl<ENABLE_PRIVATE_API> {
     #[inline(always)]
     fn node(&self) -> &Node<MainchainTransport> {
         &self.app.node
+    }
+
+    /// What a channel opening needs to know of a market that is trading
+    fn market_terms(
+        &self,
+        market_id: &truthcoin_dc::state::MarketId,
+    ) -> RpcResult<MarketTerms> {
+        let market = self
+            .node()
+            .get_market_by_id(market_id)
+            .map_err(custom_err)?
+            .ok_or_else(|| custom_err_msg("Market not found"))?;
+        if market.state() != MarketState::Trading {
+            return Err(custom_err_msg("Market is not trading"));
+        }
+        Ok(MarketTerms {
+            outcomes: market.shares().len(),
+            step_fee_sats: market.step_fee_sats,
+        })
+    }
+
+    fn channel(&self, channel_id: &ChannelId) -> RpcResult<Channel> {
+        self.app
+            .node
+            .try_get_channel(channel_id)
+            .map_err(custom_err)?
+            .ok_or_else(|| {
+                custom_err(channels::Error::UnknownChannel(*channel_id))
+            })
     }
 
     /// Price a trade against the market's mempool shares, and the prices it
@@ -1118,6 +1163,30 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
     async fn list_peers(&self) -> RpcResult<Vec<Peer>> {
         let peers = self.app.node.get_active_peers();
         Ok(peers)
+    }
+
+    async fn channel_get(
+        &self,
+        channel_id: ChannelId,
+    ) -> RpcResult<Option<Channel>> {
+        self.app
+            .node
+            .try_get_channel(&channel_id)
+            .map_err(custom_err)
+    }
+
+    async fn channel_list(
+        &self,
+        party: Option<Address>,
+    ) -> RpcResult<Vec<ListedChannel>> {
+        let channels = self.app.node.get_channels(party).map_err(custom_err)?;
+        Ok(channels
+            .into_iter()
+            .map(|(channel_id, channel)| ListedChannel {
+                channel_id,
+                channel,
+            })
+            .collect())
     }
 
     async fn list_offers(&self) -> RpcResult<Vec<rpc_api::node::OfferInfo>> {
@@ -3217,6 +3286,246 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         };
         let txid = self.send_market_trade(&market, deltas, trader, max_cost)?;
         Ok(response(Some(txid.to_string())))
+    }
+
+    async fn channel_open(
+        &self,
+        request: ChannelOpenRequest,
+    ) -> RpcResult<ChannelOpenResponse> {
+        let market_id = parse_market_id(&request.market_id)?;
+        let market = self.market_terms(&market_id)?;
+        let opening = self
+            .app
+            .wallet
+            .open_channel(
+                self.app.spend_options().map_err(custom_err)?,
+                OpeningTerms {
+                    market_id,
+                    parties: request.parties,
+                    opening: request.opening,
+                    window: request.window,
+                },
+                market,
+                fee_rate_or_min(request.fee_rate),
+            )
+            .map_err(custom_err)?;
+        let txid = match opening.actor {
+            Some(_) => None,
+            None => {
+                self.app
+                    .sign_and_send(opening.transaction.clone())
+                    .map_err(custom_err)?;
+                Some(opening.transaction.txid())
+            }
+        };
+        Ok(ChannelOpenResponse {
+            channel_id: opening.id,
+            transaction: opening.transaction,
+            txid,
+        })
+    }
+
+    async fn channel_sign_actor(
+        &self,
+        transaction: truthcoin_dc::types::Transaction,
+        party: Address,
+        balance: ChannelBalance,
+    ) -> RpcResult<Authorization> {
+        let Some(TxData::ChannelOpen { market_id, .. }) = &transaction.data
+        else {
+            return Err(custom_err_msg("Not the opening of a channel"));
+        };
+        let market = self.market_terms(market_id)?;
+        let spent = self
+            .app
+            .node
+            .try_get_spent_outputs(&transaction)
+            .map_err(custom_err)?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                custom_err_msg(
+                    "The opening spends an output this node does not know",
+                )
+            })?;
+        self.app
+            .wallet
+            .sign_channel_actor(
+                rand::rng(),
+                &transaction,
+                &spent,
+                party,
+                &balance,
+                market,
+            )
+            .map_err(custom_err)
+    }
+
+    async fn channel_send_open(
+        &self,
+        channel_id: ChannelId,
+        actor_proof: Authorization,
+    ) -> RpcResult<Txid> {
+        let authorized = self
+            .app
+            .wallet
+            .authorize_channel_open(rand::rng(), channel_id, actor_proof)
+            .map_err(custom_err)?;
+        let txid = authorized.transaction.txid();
+        self.app
+            .submit_transaction(authorized)
+            .map_err(custom_err)?;
+        self.app
+            .wallet
+            .forget_channel_open(channel_id)
+            .map_err(custom_err)?;
+        Ok(txid)
+    }
+
+    async fn channel_forget(&self, channel_id: ChannelId) -> RpcResult<()> {
+        let node = &self.app.node;
+        let in_use = node
+            .try_get_channel(&channel_id)
+            .map_err(custom_err)?
+            .is_some()
+            || node
+                .has_pending_channel_tx(&channel_id)
+                .map_err(custom_err)?;
+        if in_use {
+            return Err(custom_err(wallet::Error::from(Refusal::ChannelInUse)));
+        }
+        self.app
+            .wallet
+            .forget_channel(channel_id)
+            .map_err(custom_err)
+    }
+
+    async fn channel_list_mine(&self) -> RpcResult<OwnChannels> {
+        let wallet = &self.app.wallet;
+        let channels = wallet
+            .channel_records()
+            .map_err(custom_err)?
+            .into_iter()
+            .map(|(channel_id, party, record)| {
+                let channel = self
+                    .app
+                    .node
+                    .try_get_channel(&channel_id)
+                    .map_err(custom_err)?;
+                let window_end = channel.as_ref().and_then(|channel| {
+                    let pending = channel.pending.as_ref()?;
+                    Some(pending.height.saturating_add(channel.window))
+                });
+                Ok(OwnChannel {
+                    channel_id,
+                    party,
+                    channel,
+                    agreed: record.agreed().cloned(),
+                    record,
+                    window_end,
+                })
+            })
+            .collect::<RpcResult<_>>()?;
+        Ok(OwnChannels {
+            channels,
+            pending_opens: wallet.pending_opens().map_err(custom_err)?,
+        })
+    }
+
+    async fn channel_propose(
+        &self,
+        channel_id: ChannelId,
+        party: Address,
+        trade: ChannelTrade,
+    ) -> RpcResult<ChannelProposal> {
+        let channel = self.channel(&channel_id)?;
+        let [update, lock_in] = self
+            .app
+            .wallet
+            .propose_channel_trade(&channel, channel_id, party, &trade)
+            .map_err(custom_err)?;
+        Ok(ChannelProposal { update, lock_in })
+    }
+
+    async fn channel_record(
+        &self,
+        channel_id: ChannelId,
+        party: Address,
+    ) -> RpcResult<Option<ChannelRecord>> {
+        self.app
+            .wallet
+            .channel_record(channel_id, party)
+            .map_err(custom_err)
+    }
+
+    async fn channel_sign(
+        &self,
+        state: ChannelState,
+        signer: Address,
+    ) -> RpcResult<SignedChannelState> {
+        let channel = self.channel(&state.channel_id)?;
+        self.app
+            .wallet
+            .sign_channel_state(rand::rng(), &channel, signer, state)
+            .map_err(custom_err)
+    }
+
+    async fn channel_store(
+        &self,
+        state: SignedChannelState,
+    ) -> RpcResult<bool> {
+        let channel = self.channel(&state.state.channel_id)?;
+        self.app
+            .wallet
+            .store_channel_state(&channel, &state)
+            .map_err(custom_err)
+    }
+
+    async fn channel_close(
+        &self,
+        request: ChannelCloseRequest,
+    ) -> RpcResult<Txid> {
+        let channel = self.channel(&request.channel_id)?;
+        let built = self
+            .app
+            .wallet
+            .close_channel(
+                self.app.spend_options().map_err(custom_err)?,
+                &channel,
+                request.channel_id,
+                CloseTerms {
+                    closer: request.closer,
+                    state: request.state,
+                    accept: request.accept,
+                },
+                fee_rate_or_min(request.fee_rate),
+            )
+            .map_err(custom_err)?;
+        let txid = built.transaction.txid();
+        self.app
+            .send_channel_tx(built, request.channel_id, request.closer)
+            .map_err(custom_err)?;
+        Ok(txid)
+    }
+
+    async fn channel_punish(
+        &self,
+        request: ChannelPunishRequest,
+    ) -> RpcResult<Txid> {
+        let tx = self
+            .app
+            .wallet
+            .punish_channel(
+                self.app.spend_options().map_err(custom_err)?,
+                request.channel_id,
+                request.first,
+                request.second,
+                fee_rate_or_min(request.fee_rate),
+            )
+            .map_err(custom_err)?;
+        let txid = tx.txid();
+        self.app.sign_and_send(tx).map_err(custom_err)?;
+        Ok(txid)
     }
 
     async fn market_send_shares(
