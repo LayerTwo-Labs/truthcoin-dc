@@ -9,6 +9,7 @@ use utoipa::ToSchema;
 use crate::{
     address::Address,
     authorization::Authorization,
+    channel::{ChannelBalance, ChannelId, SignedChannelState},
     decision::DecisionType,
     error,
     hashes::{
@@ -199,6 +200,25 @@ pub enum TransactionData {
         dest: Address,
         step_fee_sats: u64,
     },
+    /// Open a channel between two parties over one market's shares
+    ChannelOpen {
+        market_id: MarketId,
+        parties: [Address; 2],
+        opening: [ChannelBalance; 2],
+        window: u32,
+    },
+    /// Post a state of a channel, or pay the channel out
+    ChannelClose {
+        channel_id: ChannelId,
+        closer: Address,
+        state: Option<Box<SignedChannelState>>,
+    },
+    /// Show that a party of a channel broke its rules
+    ChannelPunish {
+        channel_id: ChannelId,
+        first: Option<Box<SignedChannelState>>,
+        second: Box<SignedChannelState>,
+    },
 }
 
 pub type TxData = TransactionData;
@@ -244,6 +264,18 @@ impl TxData {
         matches!(self, Self::SendShares { .. })
     }
 
+    pub fn is_channel_open(&self) -> bool {
+        matches!(self, Self::ChannelOpen { .. })
+    }
+
+    pub fn is_channel_close(&self) -> bool {
+        matches!(self, Self::ChannelClose { .. })
+    }
+
+    pub fn is_channel_punish(&self) -> bool {
+        matches!(self, Self::ChannelPunish { .. })
+    }
+
     pub fn reputation_move(&self) -> Option<(Address, Address, Votecoin)> {
         match self {
             Self::TransferReputation {
@@ -261,7 +293,32 @@ impl TxData {
             | Self::RevealBallot { .. }
             | Self::AmplifyBeta { .. }
             | Self::CancelOffer { .. }
-            | Self::SendShares { .. } => None,
+            | Self::SendShares { .. }
+            | Self::ChannelOpen { .. }
+            | Self::ChannelClose { .. }
+            | Self::ChannelPunish { .. } => None,
+        }
+    }
+
+    /// Signed channel states the transaction carries, each one signature
+    /// to verify
+    pub fn channel_sigops(&self) -> usize {
+        match self {
+            Self::ChannelClose { state, .. } => usize::from(state.is_some()),
+            Self::ChannelPunish { first, .. } => {
+                1 + usize::from(first.is_some())
+            }
+            Self::ClaimDecision(_)
+            | Self::CreateMarket { .. }
+            | Self::Trade { .. }
+            | Self::SubmitBallot { .. }
+            | Self::RevealBallot { .. }
+            | Self::TransferReputation { .. }
+            | Self::AmplifyBeta { .. }
+            | Self::TakeOffer { .. }
+            | Self::CancelOffer { .. }
+            | Self::SendShares { .. }
+            | Self::ChannelOpen { .. } => 0,
         }
     }
 
@@ -276,7 +333,10 @@ impl TxData {
             | Self::RevealBallot { .. }
             | Self::TransferReputation { .. }
             | Self::AmplifyBeta { .. }
-            | Self::SendShares { .. } => None,
+            | Self::SendShares { .. }
+            | Self::ChannelOpen { .. }
+            | Self::ChannelClose { .. }
+            | Self::ChannelPunish { .. } => None,
         }
     }
 }
@@ -406,6 +466,46 @@ impl Transaction {
     #[inline(always)]
     pub fn canonical_size(&self) -> borsh::io::Result<u64> {
         borsh::object_length(self).map(|size| size as u64)
+    }
+
+    /// The channel a channel transaction acts on. An opening's channel is
+    /// named by its first input and its terms.
+    pub fn channel_id(&self) -> Option<ChannelId> {
+        match &self.data {
+            Some(TransactionData::ChannelOpen {
+                market_id,
+                parties,
+                opening,
+                window,
+            }) => {
+                let (first_input, _) = self.inputs.iter().next()?;
+                ChannelId::new(
+                    first_input,
+                    market_id,
+                    parties,
+                    opening,
+                    *window,
+                )
+                .ok()
+            }
+            Some(
+                TransactionData::ChannelClose { channel_id, .. }
+                | TransactionData::ChannelPunish { channel_id, .. },
+            ) => Some(*channel_id),
+            Some(
+                TransactionData::ClaimDecision(_)
+                | TransactionData::CreateMarket { .. }
+                | TransactionData::Trade { .. }
+                | TransactionData::SubmitBallot { .. }
+                | TransactionData::RevealBallot { .. }
+                | TransactionData::TransferReputation { .. }
+                | TransactionData::AmplifyBeta { .. }
+                | TransactionData::TakeOffer { .. }
+                | TransactionData::CancelOffer { .. }
+                | TransactionData::SendShares { .. },
+            )
+            | None => None,
+        }
     }
 
     /// The outputs this transaction creates, each with its outpoint
@@ -559,6 +659,18 @@ impl FilledTransaction {
 
     pub fn is_send_shares(&self) -> bool {
         self.data().as_ref().is_some_and(TxData::is_send_shares)
+    }
+
+    pub fn is_channel_open(&self) -> bool {
+        self.data().as_ref().is_some_and(TxData::is_channel_open)
+    }
+
+    pub fn is_channel_close(&self) -> bool {
+        self.data().as_ref().is_some_and(TxData::is_channel_close)
+    }
+
+    pub fn is_channel_punish(&self) -> bool {
+        self.data().as_ref().is_some_and(TxData::is_channel_punish)
     }
 
     pub fn take_offer(&self) -> Option<(&SignedOffer, Address)> {

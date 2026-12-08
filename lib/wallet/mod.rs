@@ -156,6 +156,18 @@ fn actor_to_prove(
         }
         Some(TransactionData::TransferReputation { sender, .. })
         | Some(TransactionData::SendShares { sender, .. }) => *sender,
+        Some(TransactionData::ChannelClose { closer, .. }) => *closer,
+        Some(TransactionData::ChannelOpen {
+            parties, opening, ..
+        }) => {
+            *parties
+                .iter()
+                .zip(opening)
+                .find(|(party, balance)| {
+                    balance.holds_shares() && !input_addresses.contains(party)
+                })?
+                .0
+        }
         Some(TransactionData::CancelOffer { offer }) => offer.seller,
         Some(TransactionData::SubmitBallot { voter, .. })
         | Some(TransactionData::RevealBallot { voter, .. }) => *voter,

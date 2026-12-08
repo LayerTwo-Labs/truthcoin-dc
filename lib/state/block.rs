@@ -57,6 +57,7 @@ pub fn prevalidate(
         return Err(Error::BodyTooLarge);
     }
     crate::validation::vote::check_ballot_conflicts(&body.transactions)?;
+    crate::validation::check_duplicate_channel_txs(&body.transactions)?;
 
     let mut accumulator = state
         .utreexo_accumulator
@@ -405,6 +406,7 @@ pub fn validate(
         return Err(Error::BodyTooLarge);
     }
     crate::validation::vote::check_ballot_conflicts(&body.transactions)?;
+    crate::validation::check_duplicate_channel_txs(&body.transactions)?;
     let mut accumulator = state
         .utreexo_accumulator
         .try_get(rotxn, &())
@@ -554,6 +556,7 @@ pub fn validate(
     Ok((total_fees, merkle_root))
 }
 
+#[cfg(test)]
 pub fn connect(
     state: &State,
     rwtxn: &mut RwTxn,
@@ -718,13 +721,13 @@ pub fn disconnect_tip_body(
     let height = state
         .try_get_height(rwtxn)?
         .expect("Height should not be None");
-    let skipped_tx_indices = markets::block::disconnect_begin(
-        state,
-        rwtxn,
-        &mut accumulator_diff,
-        height,
-    )?;
-    let mut trade_share_deltas = Vec::new();
+    let (skipped_tx_indices, mut trade_share_deltas) =
+        markets::block::disconnect_begin(
+            state,
+            rwtxn,
+            &mut accumulator_diff,
+            height,
+        )?;
     // revert txs, last-to-first
     body.transactions.iter().enumerate().rev().try_for_each(
         |(tx_idx, tx)| {
@@ -868,7 +871,14 @@ pub fn disconnect_tip_header(
 }
 
 fn sigops(body: &Body) -> usize {
-    body.authorizations.len() + body.actor_proofs.iter().flatten().count()
+    body.authorizations.len()
+        + body.actor_proofs.iter().flatten().count()
+        + body
+            .transactions
+            .iter()
+            .filter_map(|tx| tx.data.as_ref())
+            .map(crate::types::TxData::channel_sigops)
+            .sum::<usize>()
 }
 
 /// Address that the actor proof of a transaction proves, if any
@@ -890,6 +900,112 @@ mod test {
         state::test::{fresh_state, value_output},
         types::FilledTransaction,
     };
+
+    /// Signed channel states count toward a block's signature limit
+    #[test]
+    fn signed_states_are_sigops() {
+        use crate::types::{
+            Address, AuthorizedTransaction, Body, Transaction, TxData,
+            channel::{
+                ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+            },
+        };
+
+        let balance = ChannelBalance {
+            sats: 1_000,
+            shares: vec![0, 0],
+        };
+        let signed = Box::new(crate::state::channels::test_util::sign(
+            1,
+            ChannelState {
+                channel_id: ChannelId([1; 20]),
+                number: 2,
+                r#type: ChannelStateType::Update,
+                balances: [balance.clone(), balance],
+            },
+        ));
+        let carrying = |data| AuthorizedTransaction {
+            transaction: Transaction {
+                data: Some(data),
+                ..Transaction::default()
+            },
+            authorizations: Vec::new(),
+            actor_proof: None,
+        };
+        let body = Body::new(
+            vec![
+                carrying(TxData::ChannelPunish {
+                    channel_id: ChannelId([1; 20]),
+                    first: Some(signed.clone()),
+                    second: signed.clone(),
+                }),
+                carrying(TxData::ChannelClose {
+                    channel_id: ChannelId([2; 20]),
+                    closer: Address([3; 20]),
+                    state: Some(signed),
+                }),
+            ],
+            Coinbase::default(),
+        );
+        assert_eq!(super::sigops(&body), 3);
+    }
+
+    /// A block with two transactions for one channel is refused
+    #[test]
+    fn one_tx_per_channel() -> anyhow::Result<()> {
+        use bitcoin::hashes::Hash as _;
+
+        use crate::{
+            state::Error,
+            types::{
+                Address, AuthorizedTransaction, Body, Header, Transaction,
+                TxData, authorization::BatchVerificationContext,
+                channel::ChannelId,
+            },
+        };
+
+        let (_temp_dir, env, state) = fresh_state("one_tx_per_channel")?;
+        let archive = crate::archive::Archive::new(&env)?;
+        let batch = BatchVerificationContext::new(&mut rand::rng());
+        let close = |closer| AuthorizedTransaction {
+            transaction: Transaction {
+                data: Some(TxData::ChannelClose {
+                    channel_id: ChannelId([1; 20]),
+                    closer: Address([closer; 20]),
+                    state: None,
+                }),
+                ..Transaction::default()
+            },
+            authorizations: Vec::new(),
+            actor_proof: None,
+        };
+        let rotxn = env.read_txn()?;
+        let body = Body::new(vec![close(2), close(3)], Coinbase::default());
+        let header = Header {
+            merkle_root: Default::default(),
+            prev_side_hash: None,
+            prev_main_hash: bitcoin::BlockHash::all_zeros(),
+            roots: state.get_accumulator(&rotxn)?.get_roots(),
+        };
+        let refused = |result: Result<(), Error>| {
+            matches!(
+                result,
+                Err(Error::InvalidTransaction { reason })
+                    if reason.contains("more than one transaction for channel")
+            )
+        };
+        assert!(refused(
+            state
+                .validate_block(&rotxn, &batch, &header, 0, &body, &archive)
+                .map(drop)
+        ));
+        assert!(refused(
+            state
+                .prevalidate_block(&rotxn, &batch, &header, 0, &body, &archive)
+                .map(drop)
+        ));
+        Ok(())
+    }
 
     /// Block actor proofs obey the signature limit.
     #[test]

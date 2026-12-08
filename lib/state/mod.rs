@@ -24,6 +24,7 @@ use crate::{
         SpentOutput, Transaction, UtreexoNodeHash, UtreexoProof, VERSION,
         Version, WithdrawalBundle, WithdrawalBundleStatus,
         authorization::{self, BatchVerificationContext},
+        channel::ChannelId,
         proto::mainchain::TwoWayPegData,
         state::{MarketUtxoChanges, WithdrawalBundleInfo},
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
@@ -33,6 +34,7 @@ use crate::{
 };
 
 mod block;
+pub mod channels;
 pub mod decisions;
 mod error;
 pub mod markets;
@@ -157,10 +159,18 @@ pub struct State {
     market_utxos:
         DatabaseUnique<SerdeBincode<u32>, SerdeBincode<MarketUtxoChanges>>,
     closed_offers: DatabaseUnique<SerdeBincode<OfferId>, SerdeBincode<u32>>,
+    channels: DatabaseUnique<
+        SerdeBincode<ChannelId>,
+        SerdeBincode<channels::Channel>,
+    >,
+    channel_undo: DatabaseUnique<
+        SerdeBincode<u32>,
+        SerdeBincode<channels::ChannelUndoData>,
+    >,
 }
 
 impl State {
-    pub const NUM_DBS: u32 = 27
+    pub const NUM_DBS: u32 = 29
         + reputation::ReputationDbs::NUM_DBS
         + decisions::Dbs::NUM_DBS
         + MarketsDatabase::NUM_DBS
@@ -291,6 +301,9 @@ impl State {
             DatabaseUnique::create(env, &mut rwtxn, "market_utxos")?;
         let closed_offers =
             DatabaseUnique::create(env, &mut rwtxn, "closed_offers")?;
+        let channels = DatabaseUnique::create(env, &mut rwtxn, "channels")?;
+        let channel_undo =
+            DatabaseUnique::create(env, &mut rwtxn, "channel_undo")?;
         rwtxn.commit().map_err(RwTxnError::from)?;
         Ok(Self {
             genesis_reputation_to_miner,
@@ -325,6 +338,8 @@ impl State {
             skipped_tx_indices_undo,
             market_utxos,
             closed_offers,
+            channels,
+            channel_undo,
         })
     }
 
@@ -378,6 +393,42 @@ impl State {
         offer_id: &OfferId,
     ) -> Result<bool, Error> {
         Ok(self.closed_offers.try_get(rotxn, offer_id)?.is_some())
+    }
+
+    pub fn try_get_channel(
+        &self,
+        rotxn: &RoTxn,
+        channel_id: &ChannelId,
+    ) -> Result<Option<channels::Channel>, Error> {
+        Ok(self.channels.try_get(rotxn, channel_id)?)
+    }
+
+    /// The channel with this id. An error if there is none.
+    pub fn get_channel(
+        &self,
+        rotxn: &RoTxn,
+        channel_id: &ChannelId,
+    ) -> Result<channels::Channel, Error> {
+        self.try_get_channel(rotxn, channel_id)?
+            .ok_or_else(|| channels::Error::UnknownChannel(*channel_id).into())
+    }
+
+    /// The open channels, or those `party` is a party of
+    pub fn get_channels(
+        &self,
+        rotxn: &RoTxn,
+        party: Option<Address>,
+    ) -> Result<Vec<(ChannelId, channels::Channel)>, Error> {
+        let channels = self
+            .channels
+            .iter(rotxn)
+            .map_err(DbError::from)?
+            .filter(|(_, channel)| {
+                Ok(party.is_none_or(|party| channel.parties.contains(&party)))
+            })
+            .collect()
+            .map_err(DbError::from)?;
+        Ok(channels)
     }
 
     #[cfg(test)]
@@ -1053,8 +1104,8 @@ impl State {
         )
     }
 
-    #[inline(always)]
-    pub fn connect_block(
+    #[cfg(test)]
+    pub(crate) fn connect_block(
         &self,
         rwtxn: &mut RwTxn,
         header: &Header,

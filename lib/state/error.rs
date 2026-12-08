@@ -150,6 +150,8 @@ pub enum Error {
     #[error(transparent)]
     BorshSerialize(borsh::io::Error),
     #[error(transparent)]
+    Channel(#[from] crate::state::channels::Error),
+    #[error(transparent)]
     ConnectWithdrawalBundleSubmitted(#[from] ConnectWithdrawalBundleSubmitted),
     #[error(transparent)]
     ComputeMerkleRoot(#[from] ComputeMerkleRootError),

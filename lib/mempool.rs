@@ -15,7 +15,8 @@ use crate::{
     offers::OfferBoard,
     types::{
         Accumulator, Address, AuthorizedTransaction, OfferId, OutPoint, Output,
-        Transaction, Txid, UtreexoError, VERSION, Version,
+        Transaction, TransactionData, Txid, UtreexoError, VERSION, Version,
+        channel::ChannelId,
     },
     util::Watchable,
 };
@@ -56,6 +57,16 @@ pub enum Error {
     BallotAlreadyInMempool { voter: Address, voting_period: u32 },
     #[error("can't add transaction, offer {0} is already closed in mempool")]
     OfferAlreadyClosedInMempool(OfferId),
+    #[error(
+        "can't add transaction, channel {0} already has a transaction in \
+         mempool"
+    )]
+    ChannelTxAlreadyInMempool(ChannelId),
+    #[error(
+        "can't add transaction, it acts on channel {0} and spends an \
+         unconfirmed output"
+    )]
+    ChannelTxUnconfirmedInput(ChannelId),
     #[error("Missing transaction {0}")]
     MissingTransaction(Txid),
     #[error(transparent)]
@@ -89,13 +100,16 @@ pub struct MemPool {
         DatabaseUnique<SerdeBincode<BallotKey>, SerdeBincode<Txid>>,
     pending_offer_closes:
         DatabaseUnique<SerdeBincode<OfferId>, SerdeBincode<Txid>>,
+    /// Pending channel transactions: at most one per channel
+    pending_channel_txs:
+        DatabaseUnique<SerdeBincode<ChannelId>, SerdeBincode<Txid>>,
     pub offers: OfferBoard,
 }
 
 type BallotKey = (u32, Address, bool);
 
 impl MemPool {
-    pub const NUM_DBS: u32 = 9 + OfferBoard::NUM_DBS;
+    pub const NUM_DBS: u32 = 10 + OfferBoard::NUM_DBS;
 
     pub fn new<Tls>(env: &sneed::Env<Tls>) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
@@ -145,6 +159,9 @@ impl MemPool {
         let pending_offer_closes =
             DatabaseUnique::create(env, &mut rwtxn, "pending_offer_closes")
                 .map_err(EnvError::from)?;
+        let pending_channel_txs =
+            DatabaseUnique::create(env, &mut rwtxn, "pending_channel_txs")
+                .map_err(EnvError::from)?;
         let offers =
             OfferBoard::new(env, &mut rwtxn).map_err(EnvError::from)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
@@ -158,6 +175,7 @@ impl MemPool {
             trade_order_counter,
             pending_ballots,
             pending_offer_closes,
+            pending_channel_txs,
             offers,
         })
     }
@@ -459,6 +477,71 @@ impl MemPool {
         }
     }
 
+    /// Whether a channel has a pending transaction
+    pub fn has_pending_channel_tx(
+        &self,
+        rotxn: &RoTxn,
+        channel_id: &ChannelId,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .pending_channel_txs
+            .try_get(rotxn, channel_id)?
+            .is_some())
+    }
+
+    fn put_channel_tx(
+        &self,
+        rwtxn: &mut RwTxn,
+        transaction: &Transaction,
+    ) -> Result<(), Error> {
+        let Some(channel_id) = transaction.channel_id() else {
+            return Ok(());
+        };
+        let txid = transaction.txid();
+        if let Some(existing_txid) =
+            self.pending_channel_txs.try_get(rwtxn, &channel_id)?
+            && existing_txid != txid
+        {
+            return Err(Error::ChannelTxAlreadyInMempool(channel_id));
+        }
+        self.pending_channel_txs.put(rwtxn, &channel_id, &txid)?;
+        Ok(())
+    }
+
+    fn delete_channel_tx(
+        &self,
+        rwtxn: &mut RwTxn,
+        transaction: &Transaction,
+    ) -> Result<(), Error> {
+        let Some(channel_id) = transaction.channel_id() else {
+            return Ok(());
+        };
+        if self.pending_channel_txs.try_get(rwtxn, &channel_id)?
+            == Some(transaction.txid())
+        {
+            self.pending_channel_txs.delete(rwtxn, &channel_id)?;
+        }
+        Ok(())
+    }
+
+    /// Evict the mempool transaction for the channel that `confirmed_tx`
+    /// acts on
+    pub fn evict_channel_tx_conflicts(
+        &self,
+        rwtxn: &mut RwTxn,
+        confirmed_tx: &Transaction,
+    ) -> Result<(), Error> {
+        let Some(channel_id) = confirmed_tx.channel_id() else {
+            return Ok(());
+        };
+        match self.pending_channel_txs.try_get(rwtxn, &channel_id)? {
+            Some(txid) if txid != confirmed_tx.txid() => {
+                self.delete(rwtxn, txid)
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
     /// Evict the mempool ballot that `confirmed_tx` takes the place of
     pub fn evict_ballot_conflicts(
         &self,
@@ -488,6 +571,14 @@ impl MemPool {
                 count: ancestors.len(),
             });
         }
+        if !ancestors.is_empty()
+            && let Some(
+                TransactionData::ChannelClose { channel_id, .. }
+                | TransactionData::ChannelPunish { channel_id, .. },
+            ) = &transaction.transaction.data
+        {
+            return Err(Error::ChannelTxUnconfirmedInput(*channel_id));
+        }
         self.insert(txn, transaction)
     }
 
@@ -515,6 +606,7 @@ impl MemPool {
         }
         let () = self.put_ballot(txn, &transaction.transaction)?;
         let () = self.put_offer_close(txn, &transaction.transaction)?;
+        let () = self.put_channel_tx(txn, &transaction.transaction)?;
         for (outpoint, _) in &transaction.transaction.inputs {
             if self
                 .spent_utxos
@@ -559,6 +651,7 @@ impl MemPool {
                 let () = self.delete_decision_claims(rwtxn, &tx)?;
                 let () = self.delete_ballot(rwtxn, &tx.transaction)?;
                 let () = self.delete_offer_close(rwtxn, &tx.transaction)?;
+                let () = self.delete_channel_tx(rwtxn, &tx.transaction)?;
                 if Self::is_trade_tx(&tx) {
                     self.delete_trade_order(rwtxn, &txid)?;
                 }
@@ -664,6 +757,7 @@ impl MemPool {
         let () = self.delete_decision_claims(rwtxn, &tx)?;
         let () = self.delete_ballot(rwtxn, &tx.transaction)?;
         let () = self.delete_offer_close(rwtxn, &tx.transaction)?;
+        let () = self.delete_channel_tx(rwtxn, &tx.transaction)?;
         if Self::is_trade_tx(&tx) {
             self.delete_trade_order(rwtxn, &txid)?;
         }
@@ -1056,6 +1150,7 @@ impl Watchable<()> for MemPool {
             self.pending_decision_claims.watch().clone(),
             self.pending_ballots.watch().clone(),
             self.pending_offer_closes.watch().clone(),
+            self.pending_channel_txs.watch().clone(),
         ];
         let streams = StreamMap::from_iter(
             watchables.into_iter().map(WatchStream::new).enumerate(),
@@ -1238,6 +1333,77 @@ mod tests {
             authorizations: vec![],
             actor_proof: None,
         }
+    }
+
+    /// One transaction per channel, evicted by a confirmed one
+    #[test]
+    fn one_tx_per_channel() {
+        let (env, _dir) = make_env();
+        let mempool = MemPool::new(&env).unwrap();
+        let close = |input_seed| {
+            offer_close_tx(
+                input_seed,
+                TransactionData::ChannelClose {
+                    channel_id: ChannelId([5; 20]),
+                    closer: Address([1; 20]),
+                    state: None,
+                },
+            )
+        };
+        let first = close(1);
+        let mined = close(3);
+
+        let mut rwtxn = env.write_txn().unwrap();
+        mempool.put(&mut rwtxn, &first).unwrap();
+        assert!(matches!(
+            mempool.put(&mut rwtxn, &close(2)),
+            Err(Error::ChannelTxAlreadyInMempool(_))
+        ));
+
+        mempool
+            .evict_channel_tx_conflicts(&mut rwtxn, &mined.transaction)
+            .unwrap();
+        assert!(
+            mempool
+                .transactions
+                .try_get(&rwtxn, &first.transaction.txid())
+                .unwrap()
+                .is_none()
+        );
+        mempool.put(&mut rwtxn, &close(2)).unwrap();
+        mempool
+            .delete(&mut rwtxn, close(2).transaction.txid())
+            .unwrap();
+        mempool.put(&mut rwtxn, &first).unwrap();
+        rwtxn.commit().unwrap();
+    }
+
+    /// A close that spends a mempool output is refused
+    #[test]
+    fn channel_tx_confirmed_inputs() {
+        let (env, _dir) = make_env();
+        let mempool = MemPool::new(&env).unwrap();
+        let close = TransactionData::ChannelClose {
+            channel_id: ChannelId([5; 20]),
+            closer: Address([1; 20]),
+            state: None,
+        };
+        let mut parent = offer_close_tx(1, close.clone());
+        parent.transaction.data = None;
+        let mut child = offer_close_tx(2, close);
+        child.transaction.inputs = vec![(
+            OutPoint::Regular {
+                txid: parent.transaction.txid(),
+                vout: 0,
+            },
+            [0; 32],
+        )]
+        .into();
+
+        let mut rwtxn = env.write_txn().unwrap();
+        mempool.put(&mut rwtxn, &parent).unwrap();
+        assert!(mempool.put(&mut rwtxn, &child).is_err());
+        mempool.put_disconnected(&mut rwtxn, &child).unwrap();
     }
 
     #[test]

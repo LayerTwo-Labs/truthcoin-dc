@@ -41,6 +41,10 @@ pub enum MarketUtxoReason {
     ListingPool,
     /// A share of a listing fee pool, to a reputation holder
     ListingPayout,
+    /// An output of a channel, removed when the channel pays out
+    ChannelFunds,
+    /// What a party receives when a channel pays out
+    ChannelPayout,
 }
 
 /// An output that market code created or removed outside any transaction

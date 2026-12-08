@@ -96,6 +96,10 @@ pub mod node {
         TxData, TxIn, Txid, Votecoin, VotecoinOffer, WithdrawalBundle,
         WithdrawalBundleStatus,
         authorization::Signature,
+        channel::{
+            ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+            SignedChannelState,
+        },
         decision::DecisionType,
         market::MarketId,
         net::{Peer, PeerAddress, PeerConnectionStatus},
@@ -255,8 +259,14 @@ pub mod node {
                 ClaimDecisionPayload, Coinbase, CoinbaseTxid,
                 DecisionClaimEntry, Header, M6id, MerkleRoot, Output,
                 OutputContent, ShareDelta, SignedOffer, Transaction, TxData,
-                Txid, Votecoin, VotecoinOffer, authorization::Signature,
-                market::MarketId, transaction::Outputs,
+                Txid, Votecoin, VotecoinOffer,
+                authorization::Signature,
+                channel::{
+                    ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+                    SignedChannelState,
+                },
+                market::MarketId,
+                transaction::Outputs,
             };
             use typewit::const_marker::Bool;
             use utoipa::ToSchema;
@@ -292,10 +302,12 @@ pub mod node {
             /// manually
             #[open_api(ref_schemas[
                 Address, Authorization, BallotItem, Block, BlockHash,
-                BlockVerbose, Body, BodyVerbose, ClaimDecisionPayload, Coinbase,
+                BlockVerbose, Body, BodyVerbose, ChannelBalance, ChannelId,
+                ChannelState, ChannelStateType, ClaimDecisionPayload, Coinbase,
                 CoinbaseTxid, DecisionClaimEntry, Header, M6id, MarketId, MerkleRoot,
                 Output, OutputContent, Outputs, Signature, Transaction,
-                ShareDelta, SignedOffer, TransactionVerbose, TxData, Txid,
+                ShareDelta, SignedChannelState, SignedOffer,
+                TransactionVerbose, TxData, Txid,
                 Votecoin, VotecoinOffer, schema::BitcoinAddr,
                 schema::BitcoinBlockHash, schema::BitcoinOutPoint,
                 schema::UtreexoNodeHash, schema::UtreexoProof,
@@ -375,6 +387,7 @@ pub mod node {
         ref_schemas[
             Address, Authorization, BallotItem, BlockHash, BlockIndexOutput,
             BlockIndexSpend, BlockIndexTx, Body,
+            ChannelBalance, ChannelId, ChannelState, ChannelStateType,
             ClaimDecisionPayload, Coinbase, CoinbaseTxid, ConsensusResults,
             DecisionClaimEntry,
             DecisionContentInfo, DecisionInfo, DecisionState, DecisionSummary,
@@ -384,7 +397,8 @@ pub mod node {
             MerkleRoot, OfferId, OutPoint, Output,
             OutputContent, Outputs, ParticipationStats, PeerConnectionStatus,
             PeriodStats, ScoreChange, SharePosition, Signature, SpentOutput,
-            ShareDelta, SignedOffer, Transaction, TxData, TxIn, Txid,
+            ShareDelta, SignedChannelState, SignedOffer, Transaction,
+            TxData, TxIn, Txid,
             Votecoin, VotecoinOffer, WinningOutcome, WithdrawalBundle,
             WithdrawalBundleInfo, WithdrawalBundleStatus, schema::BitcoinAddr,
             schema::BitcoinBlockHash, schema::BitcoinOutPoint,
@@ -722,6 +736,10 @@ pub mod wallet {
         OutputContent, PointedOutput, ShareDelta, SignedOffer, Transaction,
         TxData, Txid, VerifyingKey, Votecoin, VotecoinOffer,
         authorization::{Dst, Signature},
+        channel::{
+            ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+            SignedChannelState,
+        },
         market::MarketId,
         transaction::Outputs,
         wallet::{Balance, TransferDests},
@@ -753,10 +771,12 @@ pub mod wallet {
 
     #[open_api(ref_schemas[
         Address, Authorization, BallotItem, Block, BlockHash, Body,
+        ChannelBalance, ChannelId, ChannelState, ChannelStateType,
         ClaimDecisionPayload, ClaimedDecisionInfo, Coinbase, CoinbaseTxid,
         DecisionClaimEntry, DecisionClaimItem, DimensionInput, Header, M6id, MarketId,
         MerkleRoot, OutPoint, Output, OutputContent, Outputs, Signature,
-        ShareDelta, SignedOffer, Transaction, TxData, Txid, Votecoin,
+        ShareDelta, SignedChannelState, SignedOffer, Transaction, TxData,
+        Txid, Votecoin,
         VotecoinOffer, schema::BitcoinAddr,
         schema::BitcoinBlockHash, schema::BitcoinOutPoint,
         schema::UtreexoNodeHash, schema::UtreexoProof,

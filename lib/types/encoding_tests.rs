@@ -298,3 +298,118 @@ fn spent_output_encodings() -> anyhow::Result<()> {
     assert_eq!(encodings, EXPECTED);
     Ok(())
 }
+
+fn channel_state(number: u64) -> crate::types::channel::ChannelState {
+    use crate::types::channel::{
+        ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+    };
+
+    ChannelState {
+        channel_id: ChannelId([0x51; 20]),
+        number,
+        r#type: ChannelStateType::Update,
+        balances: [
+            ChannelBalance {
+                sats: 0x52,
+                shares: vec![0x53, 0x54],
+            },
+            ChannelBalance {
+                sats: 0x55,
+                shares: vec![0x56, 0x57],
+            },
+        ],
+    }
+}
+
+/// A state signed by a fixed key with a fixed nonce source
+fn signed_channel_state(
+    number: u64,
+) -> anyhow::Result<Box<crate::types::channel::SignedChannelState>> {
+    use rand::SeedableRng as _;
+
+    use crate::types::{
+        Authorization,
+        authorization::{Dst, SigningKey, sign},
+        channel::SignedChannelState,
+    };
+
+    let scalar = curve25519_dalek::Scalar::from_bytes_mod_order([0x58; 32]);
+    let key = SigningKey::from_scalar(scalar)?;
+    let state = channel_state(number);
+    let signature = sign(
+        rand::rngs::ChaCha20Rng::seed_from_u64(number),
+        &key,
+        Dst::ChannelState,
+        &state.signing_message()?,
+    );
+    Ok(Box::new(SignedChannelState {
+        state,
+        authorization: Authorization {
+            verifying_key: (&key).into(),
+            signature,
+        },
+    }))
+}
+
+/// Borsh encodings of the share-sending and channel transaction data, a
+/// market creation with a step fee, and the message a channel state signs
+#[test]
+fn channel_encodings() -> anyhow::Result<()> {
+    use crate::types::channel::ChannelId;
+
+    const EXPECTED: [&str; 6] = [
+        "09414141414141420000004300000000000000444444444444444444444444444444444444444445454545454545454545454545454545454545454600000000000000",
+        "0a41414141414147474747474747474747474747474747474747474848484848484848484848484848484848484848520000000000000002000000530000000000000054000000000000005500000000000000020000005600000000000000570000000000000049000000",
+        "0b51515151515151515151515151515151515151514747474747474747474747474747474747474747015151515151515151515151515151515151515151020000000000000000520000000000000002000000530000000000000054000000000000005500000000000000020000005600000000000000570000000000000060eee75836664d1b6e71d8511609201f9f250889677af9220b7db00238441a3e7c049ee3e540312367256496edd685f842472568d79bc249ab7d022e0631fc0ec0807d6835c933d351d44f63aecb652872acc0a23d77318fa01e9117f8e92f01",
+        "0c5151515151515151515151515151515151515151005151515151515151515151515151515151515151030000000000000000520000000000000002000000530000000000000054000000000000005500000000000000020000005600000000000000570000000000000060eee75836664d1b6e71d8511609201f9f250889677af9220b7db00238441a3e281a96478404d682d4fb83ba4f6b40bbde5195a900a89b0ddc5cbb444fa729092c422abe9df2c995f7cfffa2e88c6e2a854c830ca9040cfb6b328d3897cac200",
+        "010100000074010000006401000000008009000a0000000000014a00000000000000000000",
+        "51515151515151515151515151515151515151510200000000000000005200000000000000020000005300000000000000540000000000000055000000000000000200000056000000000000005700000000000000",
+    ];
+    let state = channel_state(2);
+    let data = [
+        TransactionData::SendShares {
+            market_id: MarketId::new([0x41; 6]),
+            outcome_index: 0x42,
+            shares: 0x43,
+            sender: Address([0x44; 20]),
+            dest: Address([0x45; 20]),
+            step_fee_sats: 0x46,
+        },
+        TransactionData::ChannelOpen {
+            market_id: MarketId::new([0x41; 6]),
+            parties: [Address([0x47; 20]), Address([0x48; 20])],
+            opening: state.balances.clone(),
+            window: 0x49,
+        },
+        TransactionData::ChannelClose {
+            channel_id: ChannelId([0x51; 20]),
+            closer: Address([0x47; 20]),
+            state: Some(signed_channel_state(2)?),
+        },
+        TransactionData::ChannelPunish {
+            channel_id: ChannelId([0x51; 20]),
+            first: None,
+            second: signed_channel_state(3)?,
+        },
+        TransactionData::CreateMarket {
+            title: "t".to_owned(),
+            description: "d".to_owned(),
+            dimension_specs: vec![DimensionSpec::Single(DecisionId::new(
+                true, 9, 10,
+            )?)],
+            new_claims: Vec::new(),
+            trading_fee: None,
+            step_fee_sats: Some(0x4a),
+            tx_pow_hash_selector: None,
+            tx_pow_ordering: None,
+            tx_pow_difficulty: None,
+        },
+    ];
+    let mut encodings: Vec<String> = data
+        .iter()
+        .map(|data| Ok(const_hex::encode(borsh::to_vec(data)?)))
+        .collect::<anyhow::Result<_>>()?;
+    encodings.push(const_hex::encode(state.signing_message()?));
+    assert_eq!(encodings, EXPECTED);
+    Ok(())
+}

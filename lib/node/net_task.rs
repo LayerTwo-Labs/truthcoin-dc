@@ -158,6 +158,7 @@ fn connect_tip_(
             mempool.evict_decision_claim_conflicts(rwtxn, transaction)?;
         let () = mempool.evict_ballot_conflicts(rwtxn, transaction)?;
         let () = mempool.evict_offer_close_conflicts(rwtxn, transaction)?;
+        let () = mempool.evict_channel_tx_conflicts(rwtxn, transaction)?;
         let txid = transaction.txid();
         for (outpoint, _) in &transaction.inputs {
             match mempool.spender(rwtxn, outpoint)? {
@@ -304,6 +305,13 @@ pub(in crate::node) fn disconnect_tip_(
                 )?;
                 mempool.put_disconnected(rwtxn, transaction)?;
             }
+            Err(mempool::Error::ChannelTxAlreadyInMempool(_)) => {
+                let () = mempool.evict_channel_tx_conflicts(
+                    rwtxn,
+                    &transaction.transaction,
+                )?;
+                mempool.put_disconnected(rwtxn, transaction)?;
+            }
             Err(err) => return Err(err.into()),
         }
     }
@@ -358,6 +366,8 @@ fn is_fatal_peer_tx_error(err: &Error) -> bool {
             | mempool::Error::NonstandardCapInMempool { .. }
             | mempool::Error::BallotAlreadyInMempool { .. }
             | mempool::Error::OfferAlreadyClosedInMempool(_)
+            | mempool::Error::ChannelTxAlreadyInMempool(_)
+            | mempool::Error::ChannelTxUnconfirmedInput(_)
             | mempool::Error::MissingTransaction(_)
             | mempool::Error::Utreexo(_)
             | mempool::Error::UtxoDoubleSpent

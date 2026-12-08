@@ -7,17 +7,29 @@ use sneed::{RoTxn, RwTxn};
 use crate::{
     state::{
         Error, State,
+        channels::{
+            Channel, ChannelUndoData, ChannelUndoEntry, Party, Payout,
+            payout_outpoint,
+        },
         markets::{MarketId, utxos::UtxoManager},
     },
     types::{
         AccumulatorDiff, Address, Body, FilledTransaction, GetValue as _,
-        MerkleRoot, OutPoint, OutPointKey, OutputContent, Transaction, TxData,
+        MerkleRoot, OutPoint, OutPointKey, Output, OutputContent, Transaction,
+        TxData,
+        channel::ChannelId,
         state::{MarketUtxo, MarketUtxoChanges, MarketUtxoReason},
     },
 };
 
-use channel::{apply_send_shares, share_count};
-pub(crate) use channel::{check_send_shares, existing_market};
+use channel::{
+    apply_channel_close, apply_channel_open, apply_channel_punish,
+    apply_send_shares, record_channel_settlements, revert_channel_txs,
+    share_count,
+};
+pub(crate) use channel::{
+    check_channel_end, check_channel_open, check_send_shares, existing_market,
+};
 pub use market::compute_market_tags;
 use market::{
     apply_amplify_beta, apply_decision_claim, apply_market_creation,
@@ -53,6 +65,16 @@ struct StateUpdate {
     /// Listing fee outputs of the block's claims, with their periods
     listing_fee_outputs: Vec<(u32, OutPoint)>,
     fee_credits: Vec<(MarketId, u64)>,
+    channel_ops: Vec<ChannelOp>,
+}
+
+/// What one channel transaction does to its channel
+struct ChannelOp {
+    channel_id: ChannelId,
+    before: Option<Channel>,
+    after: Option<Channel>,
+    payout: Option<Payout>,
+    share_reverts: Vec<TradeShareDelta>,
 }
 
 struct MarketStateUpdate {
@@ -333,6 +355,79 @@ impl StateUpdate {
         )?;
 
         Ok(consolidation_undo)
+    }
+
+    /// Write the channel records of the block and move the sats of each
+    /// channel that ends
+    fn apply_channel_ops(
+        &mut self,
+        state: &State,
+        rwtxn: &mut RwTxn,
+        accumulator_diff: &mut AccumulatorDiff,
+        market_utxos: &mut MarketUtxoChanges,
+    ) -> Result<Vec<ChannelUndoEntry>, Error> {
+        let ops = std::mem::take(&mut self.channel_ops);
+        let mut undo_entries = Vec::with_capacity(ops.len());
+        for op in ops {
+            match &op.after {
+                Some(channel) => {
+                    state.channels.put(rwtxn, &op.channel_id, channel)?;
+                }
+                None => {
+                    state.channels.delete(rwtxn, &op.channel_id)?;
+                }
+            }
+            if let (Some(channel), Some(payout)) = (&op.before, &op.payout) {
+                let held = std::iter::once(&channel.funding)
+                    .chain(channel.settled.iter().map(|paid| &paid.outpoint));
+                for outpoint in held {
+                    let deleted = state.delete_market_utxo(
+                        rwtxn,
+                        accumulator_diff,
+                        market_utxos,
+                        outpoint,
+                        MarketUtxoReason::ChannelFunds,
+                    )?;
+                    if !deleted {
+                        return Err(crate::state::error::NoUtxo {
+                            outpoint: *outpoint,
+                        }
+                        .into());
+                    }
+                }
+                for ((party, address), sats) in Party::BOTH
+                    .into_iter()
+                    .zip(&channel.parties)
+                    .zip(payout.sats)
+                {
+                    if sats == 0 {
+                        continue;
+                    }
+                    let outpoint = payout_outpoint(&op.channel_id, party);
+                    state.insert_market_utxo(
+                        rwtxn,
+                        accumulator_diff,
+                        market_utxos,
+                        MarketUtxo {
+                            outpoint,
+                            output: Output {
+                                address: *address,
+                                content: OutputContent::Value(
+                                    bitcoin::Amount::from_sat(sats),
+                                ),
+                            },
+                            reason: MarketUtxoReason::ChannelPayout,
+                        },
+                    )?;
+                }
+            }
+            undo_entries.push(ChannelUndoEntry {
+                channel_id: op.channel_id,
+                before: op.before,
+                share_reverts: op.share_reverts,
+            });
+        }
+        Ok(undo_entries)
     }
 
     pub fn generate_trade_change_outpoint(
@@ -834,6 +929,38 @@ pub(in crate::state) fn connect_txs(
             Some(TxData::SendShares { .. }) => {
                 apply_send_shares(state, rwtxn, filled_tx, &mut state_update)?;
             }
+            Some(TxData::ChannelOpen { .. }) => {
+                apply_channel_open(state, rwtxn, filled_tx, &mut state_update)?;
+            }
+            Some(TxData::ChannelClose {
+                channel_id,
+                closer,
+                state: signed,
+            }) => {
+                apply_channel_close(
+                    state,
+                    rwtxn,
+                    *channel_id,
+                    *closer,
+                    signed.as_deref(),
+                    &mut state_update,
+                    height,
+                )?;
+            }
+            Some(TxData::ChannelPunish {
+                channel_id,
+                first,
+                second,
+            }) => {
+                apply_channel_punish(
+                    state,
+                    rwtxn,
+                    *channel_id,
+                    first.as_deref(),
+                    second,
+                    &mut state_update,
+                )?;
+            }
             None => {}
         }
     }
@@ -883,10 +1010,19 @@ pub(in crate::state) fn connect_end(
         current_period,
     } = ctxt;
     let ConnectTxs {
-        state_update,
+        mut state_update,
         skipped_tx_indices,
     } = txs;
     let mut market_utxos = MarketUtxoChanges::default();
+    let mut channel_undo = ChannelUndoData {
+        txs: state_update.apply_channel_ops(
+            state,
+            rwtxn,
+            accumulator_diff,
+            &mut market_utxos,
+        )?,
+        settled: Vec::new(),
+    };
     if let Some(consolidation_undo) = state_update.apply_all_changes(
         state,
         rwtxn,
@@ -1025,6 +1161,13 @@ pub(in crate::state) fn connect_end(
                 height,
             )?;
         for (market_id, summary) in &payout_results {
+            record_channel_settlements(
+                state,
+                rwtxn,
+                summary,
+                height,
+                &mut channel_undo.settled,
+            )?;
             let refund_sats = summary
                 .creator_refund
                 .as_ref()
@@ -1045,6 +1188,9 @@ pub(in crate::state) fn connect_end(
             };
             state.settlement_undo.put(rwtxn, &height, &undo_data)?;
         }
+    }
+    if !channel_undo.txs.is_empty() || !channel_undo.settled.is_empty() {
+        state.channel_undo.put(rwtxn, &height, &channel_undo)?;
     }
     if !market_utxos.is_empty() {
         state.market_utxos.put(rwtxn, &height, &market_utxos)?;
@@ -1071,13 +1217,18 @@ pub(in crate::state) fn connect_end(
 }
 
 /// Start to disconnect the market effects of the tip, before its
-/// transactions. Returns the indices of the trades that the tip skipped.
+/// transactions. Returns the indices of the trades that the tip skipped, and
+/// the share moves that undo its channel transactions.
 pub(in crate::state) fn disconnect_begin(
     state: &State,
     rwtxn: &mut RwTxn,
     accumulator_diff: &mut AccumulatorDiff,
     height: u32,
-) -> Result<HashSet<u32>, Error> {
+) -> Result<(HashSet<u32>, Vec<TradeShareDelta>), Error> {
+    let channel_undo = state.channel_undo.try_get(rwtxn, &height)?;
+    for (id, channel) in channel_undo.iter().flat_map(|undo| &undo.settled) {
+        state.channels.put(rwtxn, id, channel)?;
+    }
     // Settlement runs last in connect, so it reverts first here
     if let Some(settlement_undo) =
         state.settlement_undo.try_get(rwtxn, &height)?
@@ -1119,6 +1270,16 @@ pub(in crate::state) fn disconnect_begin(
         )?;
         state.consolidation_undo.delete(rwtxn, &height)?;
     }
+    let channel_share_deltas = match channel_undo {
+        Some(channel_undo) => revert_channel_txs(
+            state,
+            rwtxn,
+            accumulator_diff,
+            height,
+            channel_undo.txs,
+        )?,
+        None => Vec::new(),
+    };
     state.market_utxos.delete(rwtxn, &height)?;
     let skipped_tx_indices = state
         .skipped_tx_indices_undo
@@ -1126,7 +1287,7 @@ pub(in crate::state) fn disconnect_begin(
         .unwrap_or_default()
         .into_iter()
         .collect();
-    Ok(skipped_tx_indices)
+    Ok((skipped_tx_indices, channel_share_deltas))
 }
 
 /// Revert the market data of a transaction, before its UTXOs revert
@@ -1196,6 +1357,9 @@ pub(in crate::state) fn disconnect_tx(
                 },
             ]);
         }
+        TxData::ChannelOpen { .. }
+        | TxData::ChannelClose { .. }
+        | TxData::ChannelPunish { .. } => {}
     }
     Ok(())
 }
@@ -1211,6 +1375,7 @@ pub(in crate::state) fn disconnect_end(
     if !skipped_tx_indices.is_empty() {
         state.skipped_tx_indices_undo.delete(rwtxn, &height)?;
     }
+    state.channel_undo.delete(rwtxn, &height)?;
     let mut batched: HashMap<(Address, MarketId), HashMap<u32, i64>> =
         HashMap::new();
     for delta in &trade_share_deltas {

@@ -27,7 +27,10 @@ pub(crate) fn ballot_key(
             | TxData::AmplifyBeta { .. }
             | TxData::TakeOffer { .. }
             | TxData::CancelOffer { .. }
-            | TxData::SendShares { .. },
+            | TxData::SendShares { .. }
+            | TxData::ChannelOpen { .. }
+            | TxData::ChannelClose { .. }
+            | TxData::ChannelPunish { .. },
         )
         | None => None,
     }

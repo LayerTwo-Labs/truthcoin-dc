@@ -1,5 +1,6 @@
 //! Trades against the market maker, and their simulation for a block under construction
 
+use serde::{Deserialize, Serialize};
 use sneed::{RoTxn, RwTxn};
 
 use crate::{
@@ -14,10 +15,11 @@ use crate::{
 use super::{
     MarketStateUpdate, PendingTradeSettlement, StateUpdate, TradeApplyResult,
     TradeLeg,
-    channel::apply_send_shares,
+    channel::{apply_channel_open, apply_send_shares},
     market::{apply_amplify_beta, market_beta, running_market_state},
 };
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(in crate::state) struct TradeShareDelta {
     pub(super) address: Address,
     pub(super) market_id: MarketId,
@@ -151,6 +153,10 @@ impl TradeSimulation {
                 apply_send_shares(state, rotxn, filled_tx, &mut self.0)?;
                 Ok(TradeApplyResult::Applied)
             }
+            Some(TxData::ChannelOpen { .. }) => {
+                apply_channel_open(state, rotxn, filled_tx, &mut self.0)?;
+                Ok(TradeApplyResult::Applied)
+            }
             Some(
                 TxData::ClaimDecision(_)
                 | TxData::CreateMarket { .. }
@@ -158,7 +164,9 @@ impl TradeSimulation {
                 | TxData::RevealBallot { .. }
                 | TxData::TransferReputation { .. }
                 | TxData::TakeOffer { .. }
-                | TxData::CancelOffer { .. },
+                | TxData::CancelOffer { .. }
+                | TxData::ChannelClose { .. }
+                | TxData::ChannelPunish { .. },
             )
             | None => Ok(TradeApplyResult::Applied),
         }
