@@ -21,6 +21,7 @@ use crate::{
         Transaction, TxData, UtreexoError, UtreexoNodeHash, VERSION,
         VerifyingKey, Version,
         authorization::{self},
+        channel::{ChannelId, ChannelRecord},
         hash,
         keys::Ecies,
     },
@@ -28,6 +29,7 @@ use crate::{
 };
 
 pub mod bip32;
+pub mod channels;
 mod coins;
 mod keys;
 mod market;
@@ -288,6 +290,10 @@ pub enum Error {
     #[error("bip32 error")]
     Bip32(#[from] bip32::Error),
     #[error(transparent)]
+    Channel(#[from] crate::state::channels::Error),
+    #[error(transparent)]
+    ChannelRefused(#[from] channels::Refusal),
+    #[error(transparent)]
     Db(#[from] DbError),
     #[error("Database env error")]
     DbEnv(#[from] EnvError),
@@ -417,10 +423,19 @@ pub struct Wallet {
     /// Private keys imported from outside the seed, keyed by their address
     imported_keys:
         DatabaseUnique<SerdeBincode<Address>, SerdeBincode<[u8; 32]>>,
+    /// What each wallet party of a channel signed and holds
+    channel_records: DatabaseUnique<
+        SerdeBincode<(ChannelId, Address)>,
+        SerdeBincode<ChannelRecord>,
+    >,
+    /// Channel openings this wallet built that wait for another wallet's
+    /// actor proof
+    pending_opens:
+        DatabaseUnique<SerdeBincode<ChannelId>, SerdeBincode<Transaction>>,
 }
 
 impl Wallet {
-    pub const NUM_DBS: u32 = 17;
+    pub const NUM_DBS: u32 = 19;
 
     pub fn new(path: &Path) -> Result<Self, Error> {
         std::fs::create_dir_all(path)?;
@@ -513,6 +528,12 @@ impl Wallet {
         let imported_keys =
             DatabaseUnique::create(&env, &mut rwtxn, "imported_keys")
                 .map_err(EnvError::from)?;
+        let channel_records =
+            DatabaseUnique::create(&env, &mut rwtxn, "channel_records")
+                .map_err(EnvError::from)?;
+        let pending_opens =
+            DatabaseUnique::create(&env, &mut rwtxn, "pending_opens")
+                .map_err(EnvError::from)?;
         match version.try_get(&rwtxn, &()).map_err(DbError::from)? {
             Some(db_version)
                 if db_version
@@ -551,6 +572,8 @@ impl Wallet {
             index_to_vk,
             sealed_ballots,
             imported_keys,
+            channel_records,
+            pending_opens,
         };
         // A wallet from before the lookahead issued every address it holds.
         if wallet
@@ -777,6 +800,8 @@ impl Watchable<()> for Wallet {
             index_to_vk,
             sealed_ballots,
             imported_keys,
+            channel_records,
+            pending_opens,
         } = self;
         let watchables = [
             seed.watch().clone(),
@@ -793,6 +818,8 @@ impl Watchable<()> for Wallet {
             index_to_vk.watch().clone(),
             sealed_ballots.watch().clone(),
             imported_keys.watch().clone(),
+            channel_records.watch().clone(),
+            pending_opens.watch().clone(),
         ];
         let streams = StreamMap::from_iter(
             watchables.into_iter().map(WatchStream::new).enumerate(),

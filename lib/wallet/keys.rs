@@ -80,8 +80,23 @@ impl Wallet {
 
     pub fn authorize<R>(
         &self,
+        rng: R,
+        transaction: Transaction,
+    ) -> Result<AuthorizedTransaction, Error>
+    where
+        R: CryptoRng,
+    {
+        self.authorize_with_actor(rng, transaction, None)
+    }
+
+    /// Sign a transaction's inputs. The actor proof is `actor_proof` when
+    /// another wallet supplies it, and otherwise built from this wallet's
+    /// keys.
+    pub fn authorize_with_actor<R>(
+        &self,
         mut rng: R,
         transaction: Transaction,
+        actor_proof: Option<Authorization>,
     ) -> Result<AuthorizedTransaction, Error>
     where
         R: CryptoRng,
@@ -113,9 +128,16 @@ impl Wallet {
                 signature,
             });
         }
-        let actor_proof = self
-            .build_actor_proof(&mut rng, &txn, &transaction, &input_addresses)?
-            .map(Box::new);
+        let actor_proof = match actor_proof {
+            Some(actor_proof) => Some(actor_proof),
+            None => self.build_actor_proof(
+                &mut rng,
+                &txn,
+                &transaction,
+                &input_addresses,
+            )?,
+        }
+        .map(Box::new);
         Ok(AuthorizedTransaction {
             authorizations,
             transaction,
