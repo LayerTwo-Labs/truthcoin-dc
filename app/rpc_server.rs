@@ -31,6 +31,7 @@ use truthcoin_dc::{
         VotecoinOffer, WithdrawalBundle,
         authorization::{self, Dst, Signature},
         net::{Peer, PeerAddress},
+        transaction::SendShares,
         wallet::{Balance, TransferDests},
     },
     validation::DecisionValidator,
@@ -43,9 +44,10 @@ use truthcoin_dc_app_rpc_api::{
         DecisionFilter, DecisionListItem, DecisionState, DecisionSummary,
         MarketAmplifyBetaRequest, MarketBuyRequest, MarketBuyResponse,
         MarketDimension, MarketDimensionKind, MarketOutcome, MarketSellRequest,
-        MarketSellResponse, MarketStatus, MarketTradeRequest,
-        MarketTradeResponse, ParticipationStats, PeriodStats, VoteFilter,
-        VoteInfo, VoterInfo, VoterInfoFull, VotingPeriodFull,
+        MarketSellResponse, MarketSendSharesRequest, MarketStatus,
+        MarketTradeRequest, MarketTradeResponse, ParticipationStats,
+        PeriodStats, VoteFilter, VoteInfo, VoterInfo, VoterInfoFull,
+        VotingPeriodFull,
     },
     node::TxInfo,
     typewit::const_marker::Bool,
@@ -3215,6 +3217,37 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         };
         let txid = self.send_market_trade(&market, deltas, trader, max_cost)?;
         Ok(response(Some(txid.to_string())))
+    }
+
+    async fn market_send_shares(
+        &self,
+        request: MarketSendSharesRequest,
+    ) -> RpcResult<String> {
+        let market_id = parse_market_id(&request.market_id)?;
+        let market = self
+            .node()
+            .get_market_by_id(&market_id)
+            .map_err(custom_err)?
+            .ok_or_else(|| custom_err_msg("Market not found"))?;
+        let tx = self
+            .app
+            .wallet
+            .send_shares(
+                self.app.spend_options().map_err(custom_err)?,
+                SendShares {
+                    market_id,
+                    outcome_index: request.outcome_index,
+                    shares: request.shares,
+                    sender: request.sender,
+                    dest: request.dest,
+                    step_fee_sats: market.step_fee_sats,
+                },
+                fee_rate_or_min(request.fee_rate),
+            )
+            .map_err(custom_err)?;
+        let txid = tx.txid();
+        self.app.sign_and_send(tx).map_err(custom_err)?;
+        Ok(txid.to_string())
     }
 
     async fn market_amplify_beta(

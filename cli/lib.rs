@@ -575,6 +575,25 @@ pub enum Command {
         #[arg(long)]
         amount_sats: u64,
     },
+    /// Send shares of one outcome to another address, paying the market its
+    /// step fee
+    #[command(name = "market-send-shares", alias = "send-shares")]
+    MarketSendShares {
+        #[arg(long)]
+        market_id: String,
+        #[arg(long)]
+        outcome_index: u32,
+        #[arg(long)]
+        shares: u64,
+        /// Address holding the shares to send
+        #[arg(long)]
+        sender: Address,
+        #[arg(long)]
+        dest: Address,
+        /// Miner fee rate in sat/byte, default 1
+        #[arg(long)]
+        fee_rate: Option<u64>,
+    },
     /// Get share positions for an address
     #[command(name = "market-positions", alias = "positions")]
     MarketPositions {
@@ -1388,6 +1407,26 @@ where
             };
             let txid = rpc_client.market_amplify_beta(request).await?;
             format!("AmplifyBeta submitted for market {market_id}: {txid}")
+        }
+        Command::MarketSendShares {
+            market_id,
+            outcome_index,
+            shares,
+            sender,
+            dest,
+            fee_rate,
+        } => {
+            use truthcoin_dc_app_rpc_api::markets::MarketSendSharesRequest;
+            let request = MarketSendSharesRequest {
+                market_id: market_id.clone(),
+                outcome_index,
+                shares,
+                sender,
+                dest,
+                fee_rate,
+            };
+            let txid = rpc_client.market_send_shares(request).await?;
+            format!("Shares sent in market {market_id}: {txid}")
         }
         Command::MarketPositions { address, market_id } => {
             let addr = match address {

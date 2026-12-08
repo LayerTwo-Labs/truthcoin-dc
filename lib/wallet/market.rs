@@ -13,7 +13,7 @@ use crate::{
     },
     types::{
         Address, AmountOverflowError, Output, OutputContent, Transaction,
-        TxData,
+        TxData, transaction::SendShares,
     },
 };
 
@@ -286,6 +286,39 @@ impl Wallet {
             })?;
         Ok(tx)
     }
+
+    /// Send shares of one outcome to another address. The sender pays the
+    /// market its step fee, on top of the miner fee at `fee_rate` sat/byte.
+    pub fn send_shares(
+        &self,
+        options: SpendOptions,
+        send: SendShares,
+        fee_rate: u64,
+    ) -> Result<Transaction, Error> {
+        let SendShares {
+            market_id,
+            outcome_index,
+            shares,
+            sender,
+            dest,
+            step_fee_sats,
+        } = send;
+        let data = TxData::SendShares {
+            market_id,
+            outcome_index,
+            shares,
+            sender,
+            dest,
+            step_fee_sats,
+        };
+        self.fund_actor_tx(
+            data,
+            sender,
+            bitcoin::Amount::from_sat(step_fee_sats),
+            fee_rate,
+            options,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -293,9 +326,10 @@ mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
     use crate::types::{
-        Address, OutPoint, Output, OutputContent, Transaction, TxData,
+        Address, GetValue, OutPoint, Output, OutputContent, Transaction, TxData,
     };
 
+    use crate::types::Txid;
     use crate::wallet::test_util::options;
     use crate::wallet::{
         DecisionClaimInput, Wallet, listing_fee_outputs, new_tx,
@@ -394,6 +428,62 @@ mod tests {
             .map(|output| output.address)
             .collect();
         anyhow::ensure!(change.len() == 1 && change == new_addresses);
+        Ok(())
+    }
+
+    /// A send leaves the market's step fee unspent besides the miner fee
+    #[test]
+    fn send_pays_step_fee() -> anyhow::Result<()> {
+        use crate::{types::transaction::SendShares, validation::min_tx_fee};
+
+        let temp_dir = temp_dir::TempDir::with_prefix(format!(
+            "wallet-send-shares-{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+            std::process::id()
+        ))?;
+        let wallet = Wallet::new(temp_dir.path())?;
+        wallet.set_seed(&[0x42; 64])?;
+        let sender = wallet.get_new_address()?;
+        let coin = bitcoin::Amount::from_sat(100_000);
+        wallet.put_utxos(
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([(
+                OutPoint::Regular {
+                    txid: Txid([5; 32]),
+                    vout: 0,
+                },
+                Output {
+                    address: sender,
+                    content: OutputContent::Value(coin),
+                },
+            )]),
+        )?;
+
+        let tx = wallet.send_shares(
+            options(false),
+            SendShares {
+                market_id: crate::state::markets::MarketId::new([1; 6]),
+                outcome_index: 0,
+                shares: 500,
+                sender,
+                dest: Address([5; 20]),
+                step_fee_sats: 10,
+            },
+            1,
+        )?;
+        let value_out = tx
+            .outputs
+            .iter()
+            .map(Output::get_value)
+            .sum::<bitcoin::Amount>();
+        anyhow::ensure!(
+            coin - value_out
+                == min_tx_fee(&tx, false)? + bitcoin::Amount::from_sat(10)
+        );
+        anyhow::ensure!(tx.outputs.iter().all(|out| out.address == sender));
         Ok(())
     }
 }

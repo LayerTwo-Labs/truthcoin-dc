@@ -41,6 +41,20 @@ pub struct MarketAmplifyBetaRequest {
     pub amount_sats: u64,
 }
 
+/// Request to send shares of one outcome to another address. The sender
+/// pays the market its step fee on top of the miner fee.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct MarketSendSharesRequest {
+    pub market_id: String,
+    pub outcome_index: u32,
+    pub shares: u64,
+    /// Address holding the shares to send
+    pub sender: Address,
+    pub dest: Address,
+    /// Miner fee rate in sat/byte, default 1
+    pub fee_rate: Option<u64>,
+}
+
 /// Request to move a market's share vector: buy and sell any of its
 /// outcomes in one transaction, at the LMSR cost of the whole move
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]

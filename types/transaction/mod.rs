@@ -189,6 +189,16 @@ pub enum TransactionData {
     CancelOffer {
         offer: VotecoinOffer,
     },
+    /// Move shares of one outcome to another address. `step_fee_sats` is the
+    /// market's step fee, paid into the market's fee pool.
+    SendShares {
+        market_id: MarketId,
+        outcome_index: u32,
+        shares: u64,
+        sender: Address,
+        dest: Address,
+        step_fee_sats: u64,
+    },
 }
 
 pub type TxData = TransactionData;
@@ -230,6 +240,10 @@ impl TxData {
         matches!(self, Self::CancelOffer { .. })
     }
 
+    pub fn is_send_shares(&self) -> bool {
+        matches!(self, Self::SendShares { .. })
+    }
+
     pub fn reputation_move(&self) -> Option<(Address, Address, Votecoin)> {
         match self {
             Self::TransferReputation {
@@ -246,7 +260,8 @@ impl TxData {
             | Self::SubmitBallot { .. }
             | Self::RevealBallot { .. }
             | Self::AmplifyBeta { .. }
-            | Self::CancelOffer { .. } => None,
+            | Self::CancelOffer { .. }
+            | Self::SendShares { .. } => None,
         }
     }
 
@@ -260,7 +275,8 @@ impl TxData {
             | Self::SubmitBallot { .. }
             | Self::RevealBallot { .. }
             | Self::TransferReputation { .. }
-            | Self::AmplifyBeta { .. } => None,
+            | Self::AmplifyBeta { .. }
+            | Self::SendShares { .. } => None,
         }
     }
 }
@@ -348,6 +364,16 @@ pub struct AmplifyBeta {
     pub market_id: MarketId,
     pub amount: u64,
     pub market_author: Address,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SendShares {
+    pub market_id: MarketId,
+    pub outcome_index: u32,
+    pub shares: u64,
+    pub sender: Address,
+    pub dest: Address,
+    pub step_fee_sats: u64,
 }
 
 #[derive(
@@ -531,6 +557,10 @@ impl FilledTransaction {
         self.data().as_ref().is_some_and(TxData::is_cancel_offer)
     }
 
+    pub fn is_send_shares(&self) -> bool {
+        self.data().as_ref().is_some_and(TxData::is_send_shares)
+    }
+
     pub fn take_offer(&self) -> Option<(&SignedOffer, Address)> {
         match &self.transaction.data {
             Some(TransactionData::TakeOffer { offer, buyer }) => {
@@ -664,6 +694,28 @@ impl FilledTransaction {
             }),
             _ => None,
         }
+    }
+
+    pub fn send_shares(&self) -> Option<SendShares> {
+        let Some(TransactionData::SendShares {
+            market_id,
+            outcome_index,
+            shares,
+            sender,
+            dest,
+            step_fee_sats,
+        }) = &self.transaction.data
+        else {
+            return None;
+        };
+        Some(SendShares {
+            market_id: *market_id,
+            outcome_index: *outcome_index,
+            shares: *shares,
+            sender: *sender,
+            dest: *dest,
+            step_fee_sats: *step_fee_sats,
+        })
     }
 }
 

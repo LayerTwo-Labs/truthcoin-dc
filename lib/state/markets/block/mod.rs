@@ -16,6 +16,8 @@ use crate::{
     },
 };
 
+use channel::{apply_send_shares, share_count};
+pub(crate) use channel::{check_send_shares, existing_market};
 pub use market::compute_market_tags;
 use market::{
     apply_amplify_beta, apply_decision_claim, apply_market_creation,
@@ -33,6 +35,7 @@ use voting::{
     move_reputation, revert_reveal_ballot, revert_submit_ballot,
 };
 
+mod channel;
 mod market;
 mod pools;
 #[cfg(test)]
@@ -49,6 +52,7 @@ struct StateUpdate {
     pending_trade_settlements: Vec<PendingTradeSettlement>,
     /// Listing fee outputs of the block's claims, with their periods
     listing_fee_outputs: Vec<(u32, OutPoint)>,
+    fee_credits: Vec<(MarketId, u64)>,
 }
 
 struct MarketStateUpdate {
@@ -325,6 +329,7 @@ impl StateUpdate {
             market_utxos,
             height,
             &self.pending_trade_settlements,
+            &self.fee_credits,
         )?;
 
         Ok(consolidation_undo)
@@ -359,6 +364,7 @@ impl StateUpdate {
         market_utxos: &mut MarketUtxoChanges,
         height: u32,
         pending_trade_settlements: &[PendingTradeSettlement],
+        fee_credits: &[(MarketId, u64)],
     ) -> Result<Option<crate::state::undo::ConsolidationUndoData>, Error> {
         use crate::state::markets::{
             generate_market_author_fee_address,
@@ -372,6 +378,7 @@ impl StateUpdate {
             pending_trade_settlements
                 .iter()
                 .map(|settlement| settlement.market_id.0)
+                .chain(fee_credits.iter().map(|(market_id, _)| market_id.0))
                 .collect();
 
         if markets_to_consolidate.is_empty() {
@@ -393,6 +400,7 @@ impl StateUpdate {
                     .iter()
                     .filter(|settlement| settlement.market_id == market_id)
                     .collect();
+            let moves_treasury = !settlements.is_empty();
 
             let old_treasury_pointer = state
                 .markets()
@@ -404,7 +412,8 @@ impl StateUpdate {
             let mut old_treasury_utxos_with_outputs = Vec::new();
             let mut old_fee_utxos_with_outputs = Vec::new();
 
-            if let Some(existing_outpoint) = old_treasury_pointer
+            if moves_treasury
+                && let Some(existing_outpoint) = old_treasury_pointer
                 && let Some(utxo) = state
                     .utxos
                     .try_get(rwtxn, &OutPointKey::from(&existing_outpoint))?
@@ -430,6 +439,17 @@ impl StateUpdate {
                 total_sell_gross += settlement.sell_gross_sats;
                 fee_total += settlement.fee_sats;
             }
+            fee_total = fee_credits
+                .iter()
+                .filter(|(credited, _)| *credited == market_id)
+                .try_fold(fee_total, |total, (_, fee_sats)| {
+                    total.checked_add(*fee_sats)
+                })
+                .ok_or_else(|| Error::InvalidTransaction {
+                    reason: format!(
+                        "Fee credit overflow for market {market_id:?}"
+                    ),
+                })?;
 
             let remaining_treasury = treasury_total
                 .checked_sub(total_sell_gross)
@@ -454,9 +474,11 @@ impl StateUpdate {
                     MarketUtxoReason::Treasury,
                 )?;
             }
-            state
-                .markets()
-                .clear_market_funds_utxo(rwtxn, &market_id, false)?;
+            if moves_treasury {
+                state
+                    .markets()
+                    .clear_market_funds_utxo(rwtxn, &market_id, false)?;
+            }
 
             for settlement in &settlements {
                 let change = settlement
@@ -618,6 +640,29 @@ impl StateUpdate {
             .or_default()
             .entry(outcome)
             .or_insert(0) += delta;
+    }
+
+    /// The shares an address holds of an outcome in the block so far
+    fn effective_position(
+        &self,
+        account: Option<&crate::state::ShareAccount>,
+        address: Address,
+        market_id: MarketId,
+        outcome: u32,
+    ) -> Result<i64, Error> {
+        let owned = account
+            .map_or(0, |account| account.get_position(&market_id, outcome));
+        let pending = self
+            .share_account_changes
+            .get(&(address, market_id))
+            .and_then(|outcomes| outcomes.get(&outcome))
+            .copied()
+            .unwrap_or(0);
+        owned
+            .checked_add(pending)
+            .ok_or_else(|| Error::InvalidTransaction {
+                reason: "Share position overflow".to_string(),
+            })
     }
 
     fn add_market_creation(&mut self, creation: MarketCreation) {
@@ -785,6 +830,9 @@ pub(in crate::state) fn connect_txs(
             }
             Some(TxData::CancelOffer { offer }) => {
                 state.closed_offers.put(rwtxn, &offer.id(), &height)?;
+            }
+            Some(TxData::SendShares { .. }) => {
+                apply_send_shares(state, rwtxn, filled_tx, &mut state_update)?;
             }
             None => {}
         }
@@ -1124,6 +1172,30 @@ pub(in crate::state) fn disconnect_tx(
         TxData::CancelOffer { offer } => {
             state.closed_offers.delete(rwtxn, &offer.id())?;
         }
+        TxData::SendShares {
+            market_id,
+            outcome_index,
+            shares,
+            sender,
+            dest,
+            step_fee_sats: _,
+        } => {
+            let shares = share_count(*shares)?;
+            trade_share_deltas.extend([
+                TradeShareDelta {
+                    address: *sender,
+                    market_id: *market_id,
+                    outcome_index: *outcome_index,
+                    share_delta: shares,
+                },
+                TradeShareDelta {
+                    address: *dest,
+                    market_id: *market_id,
+                    outcome_index: *outcome_index,
+                    share_delta: -shares,
+                },
+            ]);
+        }
     }
     Ok(())
 }
@@ -1280,6 +1352,7 @@ mod tests {
                 transaction_id: [4; 32],
                 is_amplify: false,
             }],
+            &[],
         )?;
         let change = StateUpdate::generate_trade_change_outpoint(
             &market_id, &buyer, [4; 32],
@@ -1368,6 +1441,7 @@ mod tests {
                     is_amplify: false,
                 },
             ],
+            &[],
         )?;
         let after = utxo_set(state, &rwtxn)?;
         ensure_changes_match(&before, &after, &changes)?;

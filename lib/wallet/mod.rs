@@ -154,7 +154,8 @@ fn actor_to_prove(
         {
             *trader
         }
-        Some(TransactionData::TransferReputation { sender, .. }) => *sender,
+        Some(TransactionData::TransferReputation { sender, .. })
+        | Some(TransactionData::SendShares { sender, .. }) => *sender,
         Some(TransactionData::CancelOffer { offer }) => offer.seller,
         Some(TransactionData::SubmitBallot { voter, .. })
         | Some(TransactionData::RevealBallot { voter, .. }) => *voter,
@@ -704,19 +705,20 @@ impl Wallet {
         }
     }
 
-    /// Fund a transaction that `actor` signs at `fee_rate` sat/byte. The
-    /// actor's own coins pay first, then any wallet coin, and the change
-    /// goes back to the actor, so it can pay for the actor's next
-    /// transactions.
+    /// Fund a transaction that `actor` signs at `fee_rate` sat/byte, and
+    /// that pays `cost` besides its miner fee. The actor's own coins pay
+    /// first, then any wallet coin, and the change goes back to the actor,
+    /// so it can pay for the actor's next transactions.
     fn fund_actor_tx(
         &self,
         data: TxData,
         actor: Address,
+        cost: bitcoin::Amount,
         fee_rate: u64,
         options: SpendOptions,
     ) -> Result<Transaction, Error> {
         let (tx, ()) = self.fund_tx(
-            bitcoin::Amount::ZERO,
+            cost,
             Change::To(actor),
             Fee::rate(fee_rate)?,
             |spend| {

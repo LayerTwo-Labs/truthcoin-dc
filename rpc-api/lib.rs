@@ -735,7 +735,7 @@ pub mod wallet {
             DecisionClaimResponse, DimensionInput, MarketAmplifyBetaRequest,
             MarketBuyRequest, MarketBuyResponse, MarketCreateRequest,
             MarketCreateResponse, MarketSellRequest, MarketSellResponse,
-            MarketTradeRequest, MarketTradeResponse,
+            MarketSendSharesRequest, MarketTradeRequest, MarketTradeResponse,
         },
         open_api, schema,
     };
@@ -1040,6 +1040,15 @@ pub mod wallet {
             &self,
             request: MarketTradeRequest,
         ) -> RpcResult<MarketTradeResponse>;
+
+        /// Send shares of one outcome to another address, paying the market
+        /// its step fee
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "market_send_shares")]
+        async fn market_send_shares(
+            &self,
+            request: MarketSendSharesRequest,
+        ) -> RpcResult<String>;
 
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "market_amplify_beta")]

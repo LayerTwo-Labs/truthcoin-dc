@@ -239,6 +239,38 @@ pub(super) fn sell_one_buy_zero() -> Vec<ShareDelta> {
     ]
 }
 
+pub(super) fn send_shares(
+    market: &crate::state::Market,
+    shares: u64,
+    sender: Address,
+    dest: Address,
+) -> FilledTransaction {
+    filled_tx(
+        TxData::SendShares {
+            market_id: market.id,
+            outcome_index: 1,
+            shares,
+            sender,
+            dest,
+            step_fee_sats: market.step_fee_sats,
+        },
+        1_000,
+    )
+}
+
+pub(super) fn position(
+    state: &State,
+    rotxn: &RoTxn,
+    address: &Address,
+    market: &crate::state::Market,
+) -> anyhow::Result<i64> {
+    Ok(state
+        .markets()
+        .get_user_share_account(rotxn, address)?
+        .and_then(|account| account.positions.get(&(market.id, 1)).copied())
+        .unwrap_or(0))
+}
+
 pub(super) fn utxo(
     state: &State,
     rotxn: &RoTxn,

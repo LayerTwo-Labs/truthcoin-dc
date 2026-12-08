@@ -14,6 +14,7 @@ use crate::{
 use super::{
     MarketStateUpdate, PendingTradeSettlement, StateUpdate, TradeApplyResult,
     TradeLeg,
+    channel::apply_send_shares,
     market::{apply_amplify_beta, market_beta, running_market_state},
 };
 
@@ -146,7 +147,20 @@ impl TradeSimulation {
                 apply_amplify_beta(filled_tx, &mut self.0)?;
                 Ok(TradeApplyResult::Applied)
             }
-            _ => Ok(TradeApplyResult::Applied),
+            Some(TxData::SendShares { .. }) => {
+                apply_send_shares(state, rotxn, filled_tx, &mut self.0)?;
+                Ok(TradeApplyResult::Applied)
+            }
+            Some(
+                TxData::ClaimDecision(_)
+                | TxData::CreateMarket { .. }
+                | TxData::SubmitBallot { .. }
+                | TxData::RevealBallot { .. }
+                | TxData::TransferReputation { .. }
+                | TxData::TakeOffer { .. }
+                | TxData::CancelOffer { .. },
+            )
+            | None => Ok(TradeApplyResult::Applied),
         }
     }
 }
@@ -194,30 +208,18 @@ pub(super) fn apply_trade(
         let seller_account = state
             .markets()
             .get_user_share_account(rotxn, &trade.trader)?;
-        let pending_changes = state_update
-            .share_account_changes
-            .get(&(trade.trader, trade.market_id));
         for delta in trade.deltas.iter().filter(|delta| delta.shares < 0) {
-            let owned = seller_account
-                .as_ref()
-                .and_then(|account| {
-                    account
-                        .positions
-                        .get(&(trade.market_id, delta.outcome_index))
-                        .copied()
-                })
-                .unwrap_or(0);
-            let pending = pending_changes
-                .and_then(|outcomes| outcomes.get(&delta.outcome_index))
-                .copied()
-                .unwrap_or(0);
-            let effective_owned = owned + pending;
+            let effective_owned = state_update.effective_position(
+                seller_account.as_ref(),
+                trade.trader,
+                trade.market_id,
+                delta.outcome_index,
+            )?;
             if effective_owned < -delta.shares {
                 return Err(Error::InvalidTransaction {
                     reason: format!(
                         "Insufficient shares: trying to sell {} but only \
-                         own {owned} (effective: {effective_owned}) for \
-                         outcome {}",
+                         own {effective_owned} in this block for outcome {}",
                         -delta.shares, delta.outcome_index
                     ),
                 });
@@ -803,7 +805,7 @@ mod tests {
 
     /// Trade simulation rejects selling shares bought in the same block.
     #[test]
-    fn sim_rejects_same_block_sell() {
+    fn sim_same_block_sell() {
         let TradingFixture {
             env,
             state,

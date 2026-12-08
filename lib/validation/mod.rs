@@ -14,8 +14,9 @@ use crate::{
         decisions::{Decision, DecisionId},
     },
     types::{
-        AmountOverflowError, ComputeFeeError, FilledTransaction, Hash,
-        OutPoint, Output, OutputContent, Transaction, TransactionData,
+        AmountOverflowError, AmountUnderflowError, ComputeFeeError,
+        FilledTransaction, Hash, OutPoint, Output, OutputContent, Transaction,
+        TransactionData,
     },
 };
 
@@ -228,11 +229,18 @@ pub fn miner_fee(
         )
         .map_err(Error::BincodeSerialize);
     }
-    tx_fee(filled_tx)
+    let fee = tx_fee(filled_tx)?;
+    match filled_tx.send_shares() {
+        Some(send) => Ok(fee
+            .checked_sub(bitcoin::Amount::from_sat(send.step_fee_sats))
+            .ok_or(AmountUnderflowError)?),
+        None => Ok(fee),
+    }
 }
 
-/// Run the market checks for a transaction. Returns the miner fee of a trade
-/// or an amplify beta transaction, and `None` for any other transaction.
+/// Run the market checks for a transaction. Returns the miner fee of a
+/// trade, an amplify beta or a send shares transaction, and `None` for any
+/// other transaction.
 pub(crate) fn validate_market_transaction(
     state: &State,
     rotxn: &RoTxn,
@@ -293,6 +301,10 @@ pub(crate) fn validate_market_transaction(
             trade_miner_fee(&tx.transaction, tx.actor_address.is_some())
                 .map_err(Error::BincodeSerialize)?,
         ));
+    }
+    if tx.is_send_shares() {
+        MarketValidator::validate_send_shares(state, rotxn, tx)?;
+        return Ok(Some(miner_fee(tx)?));
     }
     if tx.is_submit_ballot() {
         VoteValidator::validate_ballot(state, rotxn, tx, override_height)?;

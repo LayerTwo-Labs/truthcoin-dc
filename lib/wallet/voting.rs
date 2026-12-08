@@ -39,7 +39,13 @@ impl Wallet {
             voting_period,
             commitment,
         };
-        let tx = self.fund_actor_tx(data, voter, fee_rate, options)?;
+        let tx = self.fund_actor_tx(
+            data,
+            voter,
+            bitcoin::Amount::ZERO,
+            fee_rate,
+            options,
+        )?;
         let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
         self.sealed_ballots
             .put(&mut rwtxn, &commitment, &ballot)
@@ -62,7 +68,13 @@ impl Wallet {
             votes: ballot.votes,
             salt: ballot.salt,
         };
-        self.fund_actor_tx(data, voter, fee_rate, options)
+        self.fund_actor_tx(
+            data,
+            voter,
+            bitcoin::Amount::ZERO,
+            fee_rate,
+            options,
+        )
     }
 
     /// The sealed ballot with this commitment
@@ -90,7 +102,13 @@ impl Wallet {
             dest,
             amount,
         };
-        self.fund_actor_tx(tx_data, voter_addr, fee_rate, options)
+        self.fund_actor_tx(
+            tx_data,
+            voter_addr,
+            bitcoin::Amount::ZERO,
+            fee_rate,
+            options,
+        )
     }
 
     pub fn sign_offer<R>(
@@ -160,6 +178,7 @@ impl Wallet {
         self.fund_actor_tx(
             TxData::CancelOffer { offer },
             seller,
+            bitcoin::Amount::ZERO,
             fee_rate,
             options,
         )

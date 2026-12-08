@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::state::Error;
 use crate::state::decisions::{DecisionId, DecisionType};
-use crate::state::markets::{DimensionSpec, MIN_STEP_FEE_SATS, MarketState};
+use crate::state::markets::{
+    DimensionSpec, MIN_STEP_FEE_SATS, Market, MarketId, MarketState,
+    block::{check_send_shares, existing_market},
+};
 use crate::types::{Address, DecisionClaimEntry, FilledTransaction};
 use sneed::RoTxn;
 
@@ -492,6 +495,77 @@ impl MarketValidator {
         }
 
         Ok(())
+    }
+
+    pub(super) fn trading_market(
+        state: &crate::state::State,
+        rotxn: &RoTxn,
+        market_id: &MarketId,
+    ) -> Result<Market, Error> {
+        let market = existing_market(state, rotxn, market_id)?;
+        if market.state() != MarketState::Trading {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Market not in trading state (current: {:?})",
+                    market.state()
+                ),
+            });
+        }
+        Ok(market)
+    }
+
+    pub fn validate_send_shares(
+        state: &crate::state::State,
+        rotxn: &RoTxn,
+        tx: &FilledTransaction,
+    ) -> Result<(), Error> {
+        let send =
+            tx.send_shares().ok_or_else(|| Error::InvalidTransaction {
+                reason: "Not a send shares transaction".to_string(),
+            })?;
+
+        let market = Self::trading_market(state, rotxn, &send.market_id)?;
+
+        let tradeable = usize::try_from(send.outcome_index)
+            .is_ok_and(|outcome| outcome < market.shares().len());
+        if !tradeable {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Outcome {} is not a tradeable outcome",
+                    send.outcome_index
+                ),
+            });
+        }
+
+        if send.shares == 0 {
+            return Err(Error::InvalidTransaction {
+                reason: format!("Invalid share amount {}", send.shares),
+            });
+        }
+
+        if send.sender == send.dest {
+            return Err(Error::InvalidTransaction {
+                reason: "Cannot send shares to self".to_string(),
+            });
+        }
+
+        super::VoteValidator::validate_actor_identity(tx, send.sender)?;
+
+        check_send_shares(state, rotxn, tx)?;
+
+        if send.step_fee_sats != market.step_fee_sats {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Step fee {} sats does not match the market's {} sats",
+                    send.step_fee_sats, market.step_fee_sats
+                ),
+            });
+        }
+
+        super::validate_fee_floor(
+            tx,
+            bitcoin::Amount::from_sat(send.step_fee_sats),
+        )
     }
 
     pub fn validate_amplify_beta(
