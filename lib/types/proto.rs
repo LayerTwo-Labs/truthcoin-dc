@@ -510,7 +510,7 @@ pub mod mainchain {
 
     #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct BlockHeaderInfo {
-        pub block_hash: BlockHash,
+        pub block_hash: crate::types::NonZeroBitcoinBlockHash,
         pub prev_block_hash: BlockHash,
         pub height: u32,
         pub work: Work,
@@ -874,7 +874,7 @@ pub mod mainchain {
                             height,
                             inner: block_info.try_into()?,
                         };
-                        Ok((block_hash, block_info))
+                        Ok((block_hash.get(), block_info))
                     })
                     .collect::<Result<LinkedHashMap<_, _>, _>>()?;
                 Ok(TwoWayPegData { block_info })
@@ -896,7 +896,7 @@ pub mod mainchain {
                 work,
                 timestamp,
             } = header_info;
-            let block_hash = block_hash
+            let block_hash: BlockHash = block_hash
                 .as_ref()
                 .ok_or_else(|| {
                     super::Error::missing_field::<generated::BlockHeaderInfo>(
@@ -904,6 +904,15 @@ pub mod mainchain {
                     )
                 })?
                 .decode::<generated::BlockHeaderInfo, _>("block_hash")?;
+            let block_hash =
+                crate::types::NonZeroBitcoinBlockHash::new(block_hash)
+                    .ok_or_else(|| {
+                        super::Error::invalid_field_value::<
+                            generated::BlockHeaderInfo,
+                        >(
+                            "block_hash", &block_hash.to_string()
+                        )
+                    })?;
             let prev_block_hash = prev_block_hash
                 .as_ref()
                 .ok_or_else(|| {
@@ -1155,7 +1164,7 @@ pub mod mainchain {
             let mut expected_block_hash = header_infos.head.prev_block_hash;
             // Check that ancestor infos are sequential
             for header_info in &header_infos.tail {
-                if header_info.block_hash == expected_block_hash {
+                if header_info.block_hash.get() == expected_block_hash {
                     expected_block_hash = header_info.prev_block_hash;
                 } else {
                     return Err(super::Error::invalid_repeated_value::<
@@ -1190,7 +1199,7 @@ pub mod mainchain {
             let mut expected_block_hash = infos.head.0.prev_block_hash;
             // Check that ancestor infos are sequential
             for (header_info, block_info) in &infos.tail {
-                if header_info.block_hash == expected_block_hash {
+                if header_info.block_hash.get() == expected_block_hash {
                     expected_block_hash = header_info.prev_block_hash;
                 } else {
                     return Err(super::Error::invalid_repeated_value::<
