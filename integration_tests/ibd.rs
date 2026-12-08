@@ -232,7 +232,8 @@ async fn initial_block_download_task(
     };
     // The sender may already hold blocks of its own by now.
     let expected_sender_blocks =
-        truthcoin_dc_nodes.sender.rpc_client.getblockcount().await? + BMM_BLOCKS;
+        truthcoin_dc_nodes.sender.rpc_client.getblockcount().await?
+            + BMM_BLOCKS;
     tracing::info!(blocks = %BMM_BLOCKS, "Attempting BMM");
     truthcoin_dc_nodes
         .sender
