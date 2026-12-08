@@ -222,7 +222,7 @@ pub(super) struct Cli {
     #[arg(long)]
     decision_config_testing: Option<u32>,
     /// Credit the genesis votecoin to the genesis miner instead of the
-    /// genesis voters, for testing
+    /// genesis voters, for testing. Regtest only.
     #[arg(hide = true, long)]
     genesis_reputation_to_miner: bool,
     /// If specified, the gui will not launch.
@@ -318,6 +318,10 @@ impl Cli {
                 "--mainchain-grpc-ca-cert needs an https --mainchain-grpc-url"
             );
         }
+        if self.genesis_reputation_to_miner && self.network != Network::Regtest
+        {
+            anyhow::bail!("--genesis-reputation-to-miner is for regtest only");
+        }
         Ok(Config {
             add_peers: HashSet::from_iter(self.add_peers),
             channel_watch_fee_rate: self.channel_watch_fee_rate,
@@ -356,5 +360,24 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.network, Network::Mainnet);
+    }
+
+    /// Only regtest accepts the genesis-to-miner flag.
+    #[test]
+    fn genesis_miner_regtest_only() {
+        let config = |network: &str| {
+            Cli::try_parse_from([
+                "truthcoin",
+                "--datadir=/tmp/truthcoin-cli-test",
+                "--genesis-reputation-to-miner",
+                network,
+            ])
+            .unwrap()
+            .get_config()
+        };
+        assert!(config("--network=regtest").is_ok());
+        assert!(config("--network=signet").is_err());
+        assert!(config("--network=forknet").is_err());
+        assert!(config("--network=mainnet").is_err());
     }
 }
