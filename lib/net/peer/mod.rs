@@ -80,11 +80,11 @@ pub struct PeerState {
 }
 
 /// Oldest peer version that follows the same consensus rules as this node.
-/// 0.21.0 changed consensus (the thunder 0.19 rules, and the SVD and fee
-/// rules), so chains from older peers do not validate.
+/// 0.22.0 changed consensus (the step fee, `SendShares` and channels) and
+/// started a new chain, so chains from older peers do not validate.
 pub const MIN_PEER_VERSION: Version = Version {
     major: 0,
-    minor: 21,
+    minor: 22,
     patch: 0,
 };
 

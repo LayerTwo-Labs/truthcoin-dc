@@ -230,7 +230,7 @@ impl State {
                 if db_version
                     < Version {
                         major: 0,
-                        minor: 21,
+                        minor: 22,
                         patch: 0,
                     } =>
             {

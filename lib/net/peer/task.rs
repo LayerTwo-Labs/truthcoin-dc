@@ -1220,7 +1220,7 @@ mod tests {
 
         let older = Version {
             major: 0,
-            minor: 20,
+            minor: 21,
             patch: 9,
         };
         assert!(matches!(
