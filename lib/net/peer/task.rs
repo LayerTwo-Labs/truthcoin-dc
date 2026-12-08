@@ -1230,6 +1230,76 @@ mod tests {
         assert!(check_peer_version(MIN_PEER_VERSION).is_ok());
     }
 
+    /// A peer that keeps a mainchain tip outside the local mainchain ancestry
+    /// is dropped after `MAX_UNKNOWN_MAINCHAIN_TIP_HEARTBEATS` heartbeats.
+    /// A peer tip on the local mainchain is kept.
+    #[test]
+    fn foreign_mainchain_peer_dropped() -> anyhow::Result<()> {
+        use bitcoin::hashes::Hash as _;
+
+        use super::MAX_UNKNOWN_MAINCHAIN_TIP_HEARTBEATS;
+        use crate::{
+            archive::test::{main_header_info, temp_env},
+            net::peer::{TipInfo, error::task::HandlePeerState},
+            types::{BlockHash, NonZeroBitcoinBlockHash, Tip},
+        };
+
+        let (_temp_dir, env) = temp_env("peer-foreign-mainchain")?;
+        let archive = Archive::new(&env)?;
+        {
+            let mut rwtxn = env.write_txn()?;
+            for height in 0..2 {
+                let header_info = main_header_info(height);
+                archive.put_main_header_info(&mut rwtxn, &header_info)?;
+                archive.side_tips().connect_mainchain_tip(
+                    &mut rwtxn,
+                    header_info,
+                    None,
+                )?;
+            }
+            rwtxn.commit()?;
+        }
+        let peer_state = |main_block_hash: NonZeroBitcoinBlockHash| PeerState {
+            tip_info: Some(TipInfo {
+                block_height: 0,
+                tip: Tip {
+                    block_hash: BlockHash([1; 32]),
+                    main_block_hash,
+                },
+                total_work: bitcoin::Work::from_le_bytes([0; 32]),
+            }),
+            version: Version {
+                major: 0,
+                minor: 21,
+                patch: 0,
+            },
+        };
+        let foreign = NonZeroBitcoinBlockHash::new(
+            bitcoin::BlockHash::from_byte_array([0xee; 32]),
+        )
+        .expect("non-zero bytes");
+        let rotxn = env.read_txn()?;
+        let mut task_state = TaskState::default();
+        assert!(task_state.handle_peer_state(
+            &rotxn,
+            &archive,
+            peer_state(main_header_info(0).block_hash),
+        )?);
+        for _ in 1..MAX_UNKNOWN_MAINCHAIN_TIP_HEARTBEATS {
+            assert!(!task_state.handle_peer_state(
+                &rotxn,
+                &archive,
+                peer_state(foreign),
+            )?);
+        }
+        assert!(matches!(
+            task_state.handle_peer_state(&rotxn, &archive, peer_state(foreign)),
+            Err(HandlePeerState::UnknownPeerMainchainTip(err))
+                if err.peer_main_tip == foreign
+        ));
+        Ok(())
+    }
+
     /// Delayed messages for removed peer states do not stop the connection.
     #[test]
     fn stale_peer_state_messages() -> anyhow::Result<()> {
