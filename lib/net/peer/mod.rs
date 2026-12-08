@@ -79,6 +79,15 @@ pub struct PeerState {
     version: Version,
 }
 
+/// Oldest peer version that follows the same consensus rules as this node.
+/// 0.21.0 changed consensus (the thunder 0.19 rules, and the SVD and fee
+/// rules), so chains from older peers do not validate.
+pub const MIN_PEER_VERSION: Version = Version {
+    major: 0,
+    minor: 21,
+    patch: 0,
+};
+
 /// Unique identifier for a peer state
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 #[repr(transparent)]
@@ -124,11 +133,6 @@ pub enum Info {
     Error {
         err: ConnectionError,
         resolved_peer_addr: ResolvedPeerAddress,
-    },
-    /// Need Mainchain ancestors for the specified tip
-    NeedMainchainAncestors {
-        main_hash: bitcoin::BlockHash,
-        peer_state_id: PeerStateId,
     },
     /// New tip ready (body and header exist in archive, BMM verified)
     NewTipReady(Tip),

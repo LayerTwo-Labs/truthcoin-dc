@@ -23,7 +23,7 @@ use truthcoin_dc::{
     state,
     types::{
         self, Address, Authorized, Coinbase, FilledTransaction, InPoint,
-        OutPoint, Output, Transaction,
+        NonZeroBitcoinBlockHash, OutPoint, Output, Transaction,
         proto::mainchain::{
             self,
             generated::{
@@ -65,7 +65,7 @@ pub enum Error {
     #[error("No CUSF mainchain wallet client")]
     NoCusfMainchainWalletClient,
     #[error("Failed to request mainchain ancestor info for {block_hash}")]
-    RequestMainchainAncestorInfos { block_hash: bitcoin::BlockHash },
+    RequestMainchainAncestorInfos { block_hash: NonZeroBitcoinBlockHash },
     #[error(transparent)]
     Utreexo(#[from] truthcoin_dc::types::UtreexoError),
     #[error("Unable to verify existence of CUSF mainchain service(s) at {url}")]
@@ -776,7 +776,7 @@ impl App {
                 let rotxn =
                     self.node.env().read_txn().map_err(node::Error::from)?;
                 archive
-                    .try_get_main_header_info(&rotxn, &prev_main_hash)
+                    .try_get_main_header_info(&rotxn, prev_main_hash.as_ref())
                     .map_err(node::Error::from)?
                     .is_some()
             };
@@ -797,7 +797,7 @@ impl App {
             let last_common_main_ancestor = archive
                 .last_common_main_ancestor(
                     &rotxn,
-                    prev_main_hash,
+                    prev_main_hash.get(),
                     tip_header.prev_main_hash,
                 )
                 .map_err(node::Error::from)?;
@@ -862,7 +862,7 @@ impl App {
                 &body.actor_proofs,
             )?;
             let roots = self.compute_roots(
-                prev_main_hash,
+                prev_main_hash.get(),
                 prev_side_hash,
                 &body.coinbase,
                 &mut txs,
@@ -877,7 +877,7 @@ impl App {
                 merkle_root,
                 roots,
                 prev_side_hash,
-                prev_main_hash,
+                prev_main_hash: prev_main_hash.get(),
             };
             let bribe = fee.unwrap_or_else(|| {
                 if tx_fees > bitcoin::Amount::ZERO {
@@ -893,7 +893,7 @@ impl App {
             let merkle_root =
                 types::Body::compute_merkle_root(&coinbase, &txs, &[], &[])?;
             let roots = self.compute_roots(
-                prev_main_hash,
+                prev_main_hash.get(),
                 prev_side_hash,
                 &coinbase,
                 &mut txs,
@@ -904,7 +904,7 @@ impl App {
                 merkle_root,
                 roots,
                 prev_side_hash,
-                prev_main_hash,
+                prev_main_hash: prev_main_hash.get(),
             };
             let bribe = Self::EMPTY_BLOCK_BMM_BRIBE;
             (bribe, header, body, bitcoin::Amount::ZERO)

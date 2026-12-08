@@ -31,8 +31,9 @@ use crate::{
         Accumulator, Address, AmountOverflowError, Authorized,
         AuthorizedTransaction, BlockHash, BlockIndexEvents, BmmResult, Body,
         Coinbase, FilledTransaction, Header, InPoint, MainchainSyncProgress,
-        Network, OutPoint, OutPointKey, Output, OutputContent, SpentOutput,
-        Tip, Transaction, TxIn, Txid, WithdrawalBundle,
+        Network, NonZeroBitcoinBlockHash, OutPoint, OutPointKey, Output,
+        OutputContent, SpentOutput, Tip, Transaction, TxIn, Txid,
+        WithdrawalBundle,
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
         net::{Peer, PeerAddress, ResolvedPeerAddress},
         proto::{self, mainchain},
@@ -319,7 +320,6 @@ where
             runtime,
             env.clone(),
             archive.clone(),
-            mainchain_task_handle.clone(),
             mainchain_task_event_rx,
             mempool.clone(),
             net.clone(),
@@ -791,7 +791,7 @@ where
     ) -> Result<bitcoin::BlockHash, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let hash = self.archive.get_best_main_verification(&rotxn, hash)?;
-        Ok(hash)
+        Ok(hash.get())
     }
 
     pub fn get_bmm_inclusions(
@@ -804,7 +804,7 @@ where
             .get_bmm_results(&rotxn, block_hash)?
             .into_iter()
             .filter_map(|(block_hash, bmm_res)| match bmm_res {
-                BmmResult::Verified => Some(block_hash),
+                BmmResult::Verified => Some(block_hash.get()),
                 BmmResult::Failed => None,
             })
             .collect();
@@ -1444,9 +1444,9 @@ where
 
     pub async fn request_mainchain_ancestor_infos(
         &self,
-        block_hash: bitcoin::BlockHash,
+        block_hash: NonZeroBitcoinBlockHash,
     ) -> Result<bool, Error> {
-        let mainchain_task::Response::AncestorInfos(_, res): mainchain_task::Response = self
+        let mainchain_task::Response::AncestorInfos(res): mainchain_task::Response = self
             .task_handles
             .mainchain
             .request_oneshot(mainchain_task::Request::AncestorInfos(
@@ -1469,6 +1469,15 @@ where
         body: &Body,
     ) -> Result<bool, Error> {
         let block_hash = header.hash();
+        let Some(main_block_hash) =
+            NonZeroBitcoinBlockHash::new(main_block_hash)
+        else {
+            tracing::error!(
+                %block_hash,
+                "Rejecting block {block_hash} due to all-zero mainchain block hash",
+            );
+            return Ok(false);
+        };
         // Store the header, if ancestors exist
         if let Some(parent) = header.prev_side_hash
             && self.try_get_header(parent)?.is_none()
@@ -1479,7 +1488,7 @@ where
             return Ok(false);
         }
         // Request mainchain header/infos if they do not exist
-        let mainchain_task::Response::AncestorInfos(_, res): mainchain_task::Response = self
+        let mainchain_task::Response::AncestorInfos(res): mainchain_task::Response = self
             .task_handles
             .mainchain
             .request_oneshot(mainchain_task::Request::AncestorInfos(

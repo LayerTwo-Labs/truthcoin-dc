@@ -1,7 +1,6 @@
 //! Task to manage peers and their responses
 
 use std::{
-    cmp::Ordering,
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
@@ -29,15 +28,9 @@ use crate::{
     mempool::{self, MemPool},
     net::{
         self, Net, PeerConnectionInfo, PeerConnectionMessage, PeerInfoRx,
-        PeerRequest, PeerResponse, PeerStateId, error::peer::Recoverable as _,
-        peer_message,
+        PeerRequest, PeerResponse, error::peer::Recoverable as _, peer_message,
     },
-    node::{
-        FatalErrorTx,
-        error::net_task::{self as error, Error},
-        mainchain_task::{self, MainchainTaskHandle},
-        supervise,
-    },
+    node::{FatalErrorTx, error::net_task::Error, supervise},
     state::{self, State},
     types::{
         BmmResult, Body, Header, MerkleRoot, Tip,
@@ -234,75 +227,18 @@ pub(in crate::node) fn disconnect_tip_(
         state.try_get_tip(rwtxn)?.ok_or(state::Error::NoTip)?;
     let tip_header = archive.get_header(rwtxn, tip_block_hash)?;
     let tip_body = archive.get_body(rwtxn, tip_block_hash)?;
-    let height = state.try_get_height(rwtxn)?.ok_or(state::Error::NoTip)?;
+    // The tip connected the mainchain events after its parent's
+    // `prev_main_hash`, up to and including its own, so disconnect those.
     let two_way_peg_data = {
-        let last_applied_deposit_block = state
-            .deposit_blocks
-            .rev_iter(rwtxn)
-            .map_err(DbError::from)?
-            .find_map(|(_, (block_hash, applied_height))| {
-                if applied_height < height {
-                    Ok(Some((block_hash, applied_height)))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(DbError::from)?;
-        let last_applied_withdrawal_bundle_event_block = state
-            .withdrawal_bundle_event_blocks
-            .rev_iter(rwtxn)
-            .map_err(DbError::from)?
-            .find_map(|(_, (block_hash, applied_height))| {
-                if applied_height < height {
-                    Ok(Some((block_hash, applied_height)))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(DbError::from)?;
-        let start_block_hash = match (
-            last_applied_deposit_block,
-            last_applied_withdrawal_bundle_event_block,
-        ) {
-            (None, None) => None,
-            (Some((block_hash, _)), None) | (None, Some((block_hash, _))) => {
-                Some(block_hash)
-            }
-            (
-                Some((deposit_block, deposit_block_applied_height)),
-                Some((
-                    withdrawal_event_block,
-                    withdrawal_event_block_applied_height,
-                )),
-            ) => {
-                match deposit_block_applied_height
-                    .cmp(&withdrawal_event_block_applied_height)
-                {
-                    Ordering::Less => Some(withdrawal_event_block),
-                    Ordering::Greater => Some(deposit_block),
-                    Ordering::Equal => {
-                        if archive.is_main_descendant(
-                            rwtxn,
-                            withdrawal_event_block,
-                            deposit_block,
-                        )? {
-                            Some(withdrawal_event_block)
-                        } else {
-                            assert!(archive.is_main_descendant(
-                                rwtxn,
-                                deposit_block,
-                                withdrawal_event_block
-                            )?);
-                            Some(deposit_block)
-                        }
-                    }
-                }
-            }
-        };
+        let parent_prev_main_hash = tip_header
+            .prev_side_hash
+            .map(|parent| archive.get_header(rwtxn, parent))
+            .transpose()?
+            .map(|header| header.prev_main_hash);
         let block_infos: Vec<_> = archive
             .main_ancestors(rwtxn, tip_header.prev_main_hash)
             .take_while(|ancestor| {
-                Ok(Some(ancestor) != start_block_hash.as_ref())
+                Ok(Some(ancestor) != parent_prev_main_hash.as_ref())
             })
             .filter_map(|ancestor| {
                 let block_info =
@@ -629,7 +565,6 @@ fn reorg_to_tip<ThreadLocalStorage>(
 struct NetTaskContext {
     env: sneed::Env<heed::WithoutTls>,
     archive: Archive,
-    mainchain_task: MainchainTaskHandle,
     mempool: MemPool,
     net: Net,
     state: State,
@@ -646,17 +581,7 @@ type NewTipReadyMessage =
 
 struct NetTask {
     ctxt: NetTaskContext,
-    /// Receive a request to forward to the mainchain task, with the address of
-    /// the peer connection that caused the request, and the peer state ID of
-    /// the request
-    forward_mainchain_task_request_rx:
-        UnboundedReceiver<(mainchain_task::Request, SocketAddr, PeerStateId)>,
-    /// Push a request to forward to the mainchain task, with the address of
-    /// the peer connection that caused the request, and the peer state ID of
-    /// the request
-    forward_mainchain_task_request_tx:
-        UnboundedSender<(mainchain_task::Request, SocketAddr, PeerStateId)>,
-    mainchain_task_event_rx: UnboundedReceiver<mainchain_task::Event>,
+    mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
     /// Receive a tip that is ready to reorg to, with the address of the peer
     /// connection that caused the request, if it originated from a peer.
     /// If the request originates from this node, then the socket address is
@@ -812,8 +737,8 @@ impl NetTask {
                                 BmmResult::Verified => {
                                     if ctxt.archive.is_main_descendant(
                                         &rotxn,
-                                        main_block_hash,
-                                        descendant_tip.main_block_hash,
+                                        main_block_hash.get(),
+                                        descendant_tip.main_block_hash.get(),
                                     )? {
                                         Ok(Some(main_block_hash))
                                     } else {
@@ -1168,71 +1093,6 @@ impl NetTask {
         Ok(())
     }
 
-    fn handle_mainchain_task_response(
-        ctxt: &NetTaskContext,
-        mainchain_task_request_sources: &mut HashMap<
-            mainchain_task::Request,
-            HashSet<(SocketAddr, PeerStateId)>,
-        >,
-        response: mainchain_task::Response,
-    ) -> Result<(), Error> {
-        let request = (&response).into();
-        match response {
-            mainchain_task::Response::AncestorInfos(block_hash, res) => {
-                let Some(sources) =
-                    mainchain_task_request_sources.remove(&request)
-                else {
-                    return Ok(());
-                };
-                let res = res.map_err(Arc::new);
-                for (addr, peer_state_id) in sources {
-                    let message = match res {
-                        Ok(true) => PeerConnectionMessage::MainchainAncestors(
-                            peer_state_id,
-                        ),
-                        Ok(false) => {
-                            PeerConnectionMessage::MainchainAncestorsError(
-                                error::MainchainAncestors::BlockNotAvailable {
-                                    block_hash,
-                                },
-                            )
-                        }
-                        Err(ref err) => {
-                            PeerConnectionMessage::MainchainAncestorsError(
-                                err.clone().into(),
-                            )
-                        }
-                    };
-                    let _: bool = ctxt.net.push_internal_message(message, addr);
-                }
-                Ok(())
-            }
-        }
-    }
-
-    #[inline]
-    fn handle_mainchain_task_event(
-        ctxt: &NetTaskContext,
-        mainchain_task_request_sources: &mut HashMap<
-            mainchain_task::Request,
-            HashSet<(SocketAddr, PeerStateId)>,
-        >,
-        event: mainchain_task::Event,
-    ) -> Result<(), Error> {
-        match event {
-            mainchain_task::Event::Block(event) => {
-                Self::handle_mainchain_block_event(ctxt, event)
-            }
-            mainchain_task::Event::Response(resp) => {
-                Self::handle_mainchain_task_response(
-                    ctxt,
-                    mainchain_task_request_sources,
-                    resp,
-                )
-            }
-        }
-    }
-
     async fn run(mut self) -> Result<(), Error> {
         tracing::debug!("starting net task");
         #[derive(Debug)]
@@ -1243,14 +1103,7 @@ impl NetTask {
                     <net::error::AcceptConnection as Split>::Fatal,
                 >,
             ),
-            // Forward a mainchain task request, along with the peer that
-            // caused the request, and the peer state ID of the request
-            ForwardMainchainTaskRequest(
-                mainchain_task::Request,
-                SocketAddr,
-                PeerStateId,
-            ),
-            MainchainTaskEvent(mainchain_task::Event),
+            MainchainBlockEvent(MainchainBlockEvent),
             // Apply new tip from peer or self.
             // An optional oneshot sender can be used receive the result of
             // attempting to reorg to the new tip, on the corresponding oneshot
@@ -1262,49 +1115,51 @@ impl NetTask {
             // The loop that dials known peers stopped on an error
             RedialKnownPeers(Box<net::Error>),
         }
-        let accept_connections = stream::try_unfold((), |()| {
-            let env = self.ctxt.env.clone();
-            let net = self.ctxt.net.clone();
-            let fut = async move {
-                let maybe_socket_addr =
-                    net.accept_incoming(env).await.into_nested()?;
-
-                // / Return:
-                // - The value to yield (maybe_socket_addr)
-                // - The rng for the next iteration
-                // Wrapped in Result and Option
-                Result::<_, _>::Ok(Some((maybe_socket_addr, ())))
-            };
-            Box::pin(fut)
-        })
-        .filter_map(async |item| match item {
-            Ok(Ok(maybe_socket_addr)) => Some(Ok(maybe_socket_addr)),
-            Ok(Err(non_fatal_err)) => {
-                // type the error explicitly
-                let non_fatal_err:
+        // Handshakes run concurrently: a peer that abandons one must not
+        // keep the others waiting until it times out.
+        let accept_connections =
+            stream::unfold(Some(self.ctxt.net.clone()), |net| async move {
+                let net = net?;
+                match net.next_incoming().await {
+                    Ok(incoming) => {
+                        Some((Ok((net.clone(), incoming)), Some(net)))
+                    }
+                    // The endpoint is gone: report it once, then end.
+                    Err(err) => Some((Err(err), None)),
+                }
+            })
+            .map(|next| {
+                let env = self.ctxt.env.clone();
+                async move {
+                    match next {
+                        Ok((net, incoming)) => {
+                            net.accept_incoming(env, incoming).await
+                        }
+                        Err(err) => Err(err),
+                    }
+                    .into_nested()
+                }
+            })
+            .buffer_unordered(net::MAX_CONCURRENT_HANDSHAKES)
+            .filter_map(async |item| match item {
+                Ok(Ok(maybe_socket_addr)) => Some(Ok(maybe_socket_addr)),
+                Ok(Err(non_fatal_err)) => {
+                    // type the error explicitly
+                    let non_fatal_err:
                     <net::error::AcceptConnection as Split>::Jfyi =
                     non_fatal_err;
-                tracing::error!(
-                    "Failed to accept connection: {:#}",
-                    ErrorChain::new(&non_fatal_err)
-                );
-                None
-            }
-            Err(fatal_err) => Some(Err(fatal_err)),
-        })
-        .map(MailboxItem::AcceptConnection);
-        let forward_request_stream = self
-            .forward_mainchain_task_request_rx
-            .map(|(request, addr, peer_state_id)| {
-                MailboxItem::ForwardMainchainTaskRequest(
-                    request,
-                    addr,
-                    peer_state_id,
-                )
-            });
+                    tracing::error!(
+                        "Failed to accept connection: {:#}",
+                        ErrorChain::new(&non_fatal_err)
+                    );
+                    None
+                }
+                Err(fatal_err) => Some(Err(fatal_err)),
+            })
+            .map(MailboxItem::AcceptConnection);
         let mainchain_task_event_stream = self
             .mainchain_task_event_rx
-            .map(MailboxItem::MainchainTaskEvent);
+            .map(MailboxItem::MainchainBlockEvent);
         let new_tip_ready_stream =
             self.new_tip_ready_rx.map(|(block_hash, addr, resp_tx)| {
                 MailboxItem::NewTipReady(block_hash, addr, resp_tx)
@@ -1327,7 +1182,6 @@ impl NetTask {
         };
         let mut mailbox_stream = stream::select_all([
             accept_connections.boxed(),
-            forward_request_stream.boxed(),
             mainchain_task_event_stream.boxed(),
             new_tip_ready_stream.boxed(),
             peer_info_stream.boxed(),
@@ -1345,12 +1199,6 @@ impl NetTask {
         // so a body that fails to connect penalizes its supplier
         let mut body_suppliers =
             HashMap::<crate::types::BlockHash, SocketAddr>::new();
-        // Map associating mainchain task requests with the peer(s) that
-        // caused the request, and the request peer state ID
-        let mut mainchain_task_request_sources = HashMap::<
-            mainchain_task::Request,
-            HashSet<(SocketAddr, PeerStateId)>,
-        >::new();
         // Backoff state for peers that this node dialed
         let mut reconnect_backoff =
             HashMap::<PeerAddress, ReconnectBackoff>::new();
@@ -1376,30 +1224,9 @@ impl NetTask {
                         );
                     }
                 },
-                MailboxItem::ForwardMainchainTaskRequest(
-                    request,
-                    peer,
-                    peer_state_id,
-                ) => {
-                    if self.ctxt.mainchain_task.request(request).is_err() {
-                        tracing::warn!(
-                            ?request,
-                            %peer,
-                            "the mainchain task took no request"
-                        );
-                        continue;
-                    }
-                    mainchain_task_request_sources
-                        .entry(request)
-                        .or_default()
-                        .insert((peer, peer_state_id));
-                }
-                MailboxItem::MainchainTaskEvent(event) => {
-                    let () = Self::handle_mainchain_task_event(
-                        &self.ctxt,
-                        &mut mainchain_task_request_sources,
-                        event,
-                    )?;
+                MailboxItem::MainchainBlockEvent(event) => {
+                    let () =
+                        Self::handle_mainchain_block_event(&self.ctxt, event)?;
                 }
                 MailboxItem::NewTipReady(new_tip, addr, resp_tx) => {
                     let reorg_result = task::block_in_place(|| {
@@ -1419,18 +1246,24 @@ impl NetTask {
                             {
                                 return Ok(false);
                             }
-                            let side_tips_tip = self
-                                .ctxt
-                                .archive
-                                .side_tips()
-                                .get_mainchain_tip(&rotxn)
-                                .map_err(archive::Error::from)?;
-                            if !self.ctxt.archive.is_main_descendant(
-                                &rotxn,
-                                new_tip.main_block_hash,
-                                side_tips_tip.block_hash(),
-                            )? {
-                                return Ok(false);
+                            {
+                                let Some(side_tips_tip) = self
+                                    .ctxt
+                                    .archive
+                                    .side_tips()
+                                    .get_mainchain_tip(&rotxn)
+                                    .map_err(archive::Error::from)?
+                                    .try_block_hash()
+                                else {
+                                    return Ok(false);
+                                };
+                                if !self.ctxt.archive.is_main_descendant(
+                                    &rotxn,
+                                    new_tip.main_block_hash.get(),
+                                    side_tips_tip.get(),
+                                )? {
+                                    return Ok(false);
+                                }
                             }
                         }
                         reorg_to_tip(
@@ -1679,21 +1512,6 @@ impl NetTask {
                                 reconnect_addr
                             });
                         }
-                        PeerConnectionInfo::NeedMainchainAncestors {
-                            main_hash,
-                            peer_state_id,
-                        } => {
-                            let request =
-                                mainchain_task::Request::AncestorInfos(
-                                    main_hash,
-                                );
-                            let () = self
-                                .forward_mainchain_task_request_tx
-                                .unbounded_send((request, addr, peer_state_id))
-                                .map_err(|_| {
-                                    Error::ForwardMainchainTaskRequest
-                                })?;
-                        }
                         PeerConnectionInfo::NewTipReady(new_tip) => {
                             tracing::debug!(
                                 ?new_tip,
@@ -1837,8 +1655,7 @@ impl NetTaskHandle {
         runtime: &tokio::runtime::Runtime,
         env: sneed::Env<heed::WithoutTls>,
         archive: Archive,
-        mainchain_task: MainchainTaskHandle,
-        mainchain_task_event_rx: UnboundedReceiver<mainchain_task::Event>,
+        mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
         mempool: MemPool,
         net: Net,
         peer_info_rx: PeerInfoRx,
@@ -1852,20 +1669,13 @@ impl NetTaskHandle {
         let ctxt = NetTaskContext {
             env,
             archive,
-            mainchain_task,
             mempool,
             net,
             state,
         };
-        let (
-            forward_mainchain_task_request_tx,
-            forward_mainchain_task_request_rx,
-        ) = mpsc::unbounded();
         let (new_tip_ready_tx, new_tip_ready_rx) = mpsc::unbounded();
         let task = NetTask {
             ctxt,
-            forward_mainchain_task_request_tx,
-            forward_mainchain_task_request_rx,
             mainchain_task_event_rx,
             new_tip_ready_tx: new_tip_ready_tx.clone(),
             new_tip_ready_rx,
@@ -1989,8 +1799,8 @@ mod test {
         state,
         types::{
             Accumulator, AccumulatorDiff, Body, Coinbase, Header, MerkleRoot,
-            Network, OutPoint, OutPointKey, Output, OutputContent,
-            PointedOutput, Transaction, hash,
+            Network, NonZeroBitcoinBlockHash, OutPoint, OutPointKey, Output,
+            OutputContent, PointedOutput, Transaction, hash,
             net::PeerConnectionStatus,
             proto::mainchain::{
                 BlockHeaderInfo, BlockInfo, Event as MainchainBlockEvent,
@@ -2031,7 +1841,10 @@ mod test {
     /// Connect a mainchain tip, so that block selection finds its height
     fn connect_main_tip(node: &Node) -> anyhow::Result<()> {
         let header_info = BlockHeaderInfo {
-            block_hash: bitcoin::BlockHash::from_byte_array([0xaa; 32]),
+            block_hash: NonZeroBitcoinBlockHash::new(
+                bitcoin::BlockHash::from_byte_array([0xaa; 32]),
+            )
+            .expect("non-zero bytes"),
             prev_block_hash: bitcoin::BlockHash::all_zeros(),
             height: 0,
             work: bitcoin::Target::MAX.to_work(),
@@ -3040,10 +2853,6 @@ mod test {
             node.mempool.put(&mut rwtxn, &first_tx)?;
             rwtxn.commit()?;
 
-            let (
-                forward_mainchain_task_request_tx,
-                forward_mainchain_task_request_rx,
-            ) = mpsc::unbounded();
             let (_mainchain_task_event_tx, mainchain_task_event_rx) =
                 mpsc::unbounded();
             let (new_tip_ready_tx, new_tip_ready_rx) = mpsc::unbounded();
@@ -3052,13 +2861,10 @@ mod test {
                 ctxt: NetTaskContext {
                     env: node.env.clone(),
                     archive: node.archive.clone(),
-                    mainchain_task: node.task_handles.mainchain.clone(),
                     mempool: node.mempool.clone(),
                     net: node.net.clone(),
                     state: node.state.clone(),
                 },
-                forward_mainchain_task_request_tx,
-                forward_mainchain_task_request_rx,
                 mainchain_task_event_rx,
                 new_tip_ready_tx,
                 new_tip_ready_rx,
@@ -3336,7 +3142,6 @@ mod test {
             let ctxt = NetTaskContext {
                 env: node.env.clone(),
                 archive: node.archive.clone(),
-                mainchain_task: node.task_handles.mainchain.clone(),
                 mempool: node.mempool.clone(),
                 net: node.net.clone(),
                 state: node.state.clone(),
@@ -3357,7 +3162,10 @@ mod test {
                     block_hash,
                     descendant_tip: Some(Tip {
                         block_hash,
-                        main_block_hash: bitcoin::BlockHash::all_zeros(),
+                        main_block_hash: NonZeroBitcoinBlockHash::new(
+                            bitcoin::BlockHash::from_byte_array([1; 32]),
+                        )
+                        .expect("non-zero bytes"),
                     }),
                     ancestor: None,
                     height: Some(0),
@@ -3387,7 +3195,10 @@ mod test {
                 tokio::task::yield_now().await;
             }
             let main_block = BlockHeaderInfo {
-                block_hash: bitcoin::BlockHash::from_byte_array([1; 32]),
+                block_hash: NonZeroBitcoinBlockHash::new(
+                    bitcoin::BlockHash::from_byte_array([1; 32]),
+                )
+                .expect("non-zero bytes"),
                 prev_block_hash: bitcoin::BlockHash::all_zeros(),
                 height: 0,
                 work: bitcoin::Target::MAX.to_work(),
@@ -3401,7 +3212,7 @@ mod test {
             let first = Header {
                 merkle_root: MerkleRoot::from([1; 32]),
                 prev_side_hash: None,
-                prev_main_hash: main_block.block_hash,
+                prev_main_hash: main_block.block_hash.get(),
                 roots: Vec::new(),
             };
             let second = Header {
@@ -3413,7 +3224,6 @@ mod test {
             let ctxt = NetTaskContext {
                 env: node.env.clone(),
                 archive: node.archive.clone(),
-                mainchain_task: node.task_handles.mainchain.clone(),
                 mempool: node.mempool.clone(),
                 net: node.net.clone(),
                 state: node.state.clone(),
@@ -3461,7 +3271,10 @@ mod test {
                 tokio::task::yield_now().await;
             }
             let prev_main = BlockHeaderInfo {
-                block_hash: bitcoin::BlockHash::from_byte_array([1; 32]),
+                block_hash: NonZeroBitcoinBlockHash::new(
+                    bitcoin::BlockHash::from_byte_array([1; 32]),
+                )
+                .expect("non-zero bytes"),
                 prev_block_hash: bitcoin::BlockHash::all_zeros(),
                 height: 0,
                 work: bitcoin::Target::MAX.to_work(),
@@ -3480,7 +3293,7 @@ mod test {
                     crate::types::FilledTransaction,
                 >(&coinbase, &[], &[], &[])?,
                 prev_side_hash: None,
-                prev_main_hash: prev_main.block_hash,
+                prev_main_hash: prev_main.block_hash.get(),
                 roots: Vec::new(),
             };
             let mut rwtxn = node.env.write_txn()?;
@@ -3552,15 +3365,21 @@ mod test {
                 tokio::task::yield_now().await;
             }
             let main_parent = BlockHeaderInfo {
-                block_hash: bitcoin::BlockHash::from_byte_array([2; 32]),
+                block_hash: NonZeroBitcoinBlockHash::new(
+                    bitcoin::BlockHash::from_byte_array([2; 32]),
+                )
+                .unwrap(),
                 prev_block_hash: bitcoin::BlockHash::all_zeros(),
                 height: 0,
                 work: bitcoin::Target::MAX.to_work(),
                 timestamp: 0,
             };
             let main_header = BlockHeaderInfo {
-                block_hash: bitcoin::BlockHash::from_byte_array([1; 32]),
-                prev_block_hash: main_parent.block_hash,
+                block_hash: NonZeroBitcoinBlockHash::new(
+                    bitcoin::BlockHash::from_byte_array([1; 32]),
+                )
+                .unwrap(),
+                prev_block_hash: main_parent.block_hash.get(),
                 height: main_parent.height + 1,
                 work: bitcoin::Target::MAX.to_work(),
                 timestamp: 0,
@@ -3568,7 +3387,7 @@ mod test {
             let header = Header {
                 merkle_root: MerkleRoot::from([7; 32]),
                 prev_side_hash: None,
-                prev_main_hash: main_parent.block_hash,
+                prev_main_hash: main_parent.block_hash.get(),
                 roots: Vec::new(),
             };
             let block_hash = header.hash();
@@ -3618,7 +3437,6 @@ mod test {
             let ctxt = NetTaskContext {
                 env: node.env.clone(),
                 archive: node.archive.clone(),
-                mainchain_task: node.task_handles.mainchain.clone(),
                 mempool: node.mempool.clone(),
                 net: node.net.clone(),
                 state: node.state.clone(),
@@ -3627,7 +3445,7 @@ mod test {
                 NetTask::handle_mainchain_block_event(
                     &ctxt,
                     MainchainBlockEvent::DisconnectBlock {
-                        block_hash: main_header.block_hash,
+                        block_hash: main_header.block_hash.get(),
                     },
                 )?;
             }

@@ -234,7 +234,7 @@ pub fn try_get_market_price_history(
                 let bmm_main_hash =
                     archive.get_best_main_verification(rotxn, block_hash)?;
                 let mainchain_timestamp = archive
-                    .get_main_header_info(rotxn, &bmm_main_hash)?
+                    .get_main_header_info(rotxn, bmm_main_hash.as_ref())?
                     .timestamp;
                 Ok(BlockMarketChanges {
                     height,

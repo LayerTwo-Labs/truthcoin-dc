@@ -573,6 +573,38 @@ pub mod mailbox {
     }
 }
 
+pub(in crate::net::peer) mod task {
+    use thiserror::Error;
+
+    use crate::{
+        net::peer::error::Recoverable, types::NonZeroBitcoinBlockHash,
+    };
+
+    #[derive(Debug, Error)]
+    #[error(
+        "peer mainchain tip {peer_main_tip} is not in local mainchain tip \
+         {local_main_tip} ancestry"
+    )]
+    pub struct UnknownPeerMainchainTip {
+        pub peer_main_tip: NonZeroBitcoinBlockHash,
+        pub local_main_tip: NonZeroBitcoinBlockHash,
+    }
+
+    impl Recoverable for UnknownPeerMainchainTip {
+        fn may_reconnect(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug, Error)]
+    pub enum HandlePeerState {
+        #[error("archive error")]
+        Archive(#[from] crate::archive::Error),
+        #[error(transparent)]
+        UnknownPeerMainchainTip(#[from] UnknownPeerMainchainTip),
+    }
+}
+
 #[derive(Debug, Error)]
 #[must_use]
 pub enum Error {
@@ -582,6 +614,11 @@ pub enum Error {
     Connection(#[from] quinn::ConnectionError),
     #[error("Database env error")]
     DbEnv(#[from] sneed::env::Error),
+    #[error(
+        "peer version {version} is older than the minimum compatible version {}",
+        crate::net::peer::MIN_PEER_VERSION
+    )]
+    IncompatibleVersion { version: crate::types::Version },
     #[error(transparent)]
     Mailbox(#[from] mailbox::Error),
     #[error("missing peer state for id {0}")]
@@ -606,6 +643,19 @@ pub enum Error {
     SendResponse(#[from] connection::SendResponse),
     #[error("state error")]
     State(#[from] crate::state::Error),
+    #[error(transparent)]
+    UnknownPeerMainchainTip(#[from] task::UnknownPeerMainchainTip),
+}
+
+impl From<task::HandlePeerState> for Error {
+    fn from(err: task::HandlePeerState) -> Self {
+        match err {
+            task::HandlePeerState::Archive(err) => Self::Archive(err),
+            task::HandlePeerState::UnknownPeerMainchainTip(err) => {
+                Self::UnknownPeerMainchainTip(err)
+            }
+        }
+    }
 }
 
 impl Recoverable for Error {
@@ -621,11 +671,13 @@ impl Recoverable for Error {
             | Self::State(_) => true,
             Self::PeerBan(_) => false,
             Self::Connection(err) => err.may_reconnect(),
+            Self::IncompatibleVersion { .. } => false,
             Self::Mailbox(err) => err.may_reconnect(),
             Self::ReceiveResponse(err) => err.may_reconnect(),
             Self::SendHeartbeat(err) => err.may_reconnect(),
             Self::SendRequest(err) => err.may_reconnect(),
             Self::SendResponse(err) => err.may_reconnect(),
+            Self::UnknownPeerMainchainTip(err) => err.may_reconnect(),
         }
     }
 }
@@ -668,6 +720,7 @@ impl Error {
             Self::Archive(_)
             | Self::Connection(_)
             | Self::DbEnv(_)
+            | Self::IncompatibleVersion { .. }
             | Self::MemPool(_)
             | Self::MissingPeerState(_)
             | Self::Offers(_)
@@ -677,7 +730,8 @@ impl Error {
             | Self::SendInfo
             | Self::SendRequest(_)
             | Self::SendResponse(_)
-            | Self::State(_) => false,
+            | Self::State(_)
+            | Self::UnknownPeerMainchainTip(_) => false,
             Self::Mailbox(err) => err.is_bad_magic(),
             Self::ReceiveResponse(err) => err.is_bad_magic(),
         }
@@ -799,8 +853,12 @@ mod test {
         let ban_reason = crate::net::peer::BanReason::BmmVerificationFailed(
             crate::types::Tip {
                 block_hash: crate::types::BlockHash([0; 32]),
-                main_block_hash:
-                    <bitcoin::BlockHash as bitcoin::hashes::Hash>::all_zeros(),
+                main_block_hash: crate::types::NonZeroBitcoinBlockHash::new(
+                    <bitcoin::BlockHash as bitcoin::hashes::Hash>::from_byte_array(
+                        [1; 32],
+                    ),
+                )
+                .expect("non-zero bytes"),
             },
         );
         let err = Error::Mailbox(mailbox::Error::BlockingTask(
