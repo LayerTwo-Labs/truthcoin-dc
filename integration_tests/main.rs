@@ -7,6 +7,7 @@ use tracing_subscriber::{filter as tracing_filter, layer::SubscriberExt};
 mod block_index;
 mod block_template;
 mod block_template_address;
+mod channel_reorg;
 mod ibd;
 mod integration_test;
 mod mainchain_tls;

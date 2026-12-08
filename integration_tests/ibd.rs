@@ -26,15 +26,15 @@ use crate::{
 };
 
 #[derive(Debug)]
-struct TruthcoinNodes {
+pub(crate) struct TruthcoinNodes {
     /// Sidechain process that will be sending blocks
-    sender: PostSetup,
+    pub(crate) sender: PostSetup,
     /// The sidechain instance that will be syncing blocks
-    syncer: PostSetup,
+    pub(crate) syncer: PostSetup,
 }
 
 /// Initial setup for the test
-async fn setup(
+pub(crate) async fn setup(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<(EnforcerPostSetup, TruthcoinNodes)> {
@@ -80,7 +80,7 @@ async fn setup(
 }
 
 /// Check that a truthcoin node is connected to the specified peer
-async fn check_peer_connection(
+pub(crate) async fn check_peer_connection(
     truthcoin_dc_setup: &PostSetup,
     expected_peer: SocketAddr,
 ) -> anyhow::Result<()> {

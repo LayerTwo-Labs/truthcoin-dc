@@ -16,17 +16,23 @@ use futures::{
 };
 use tokio::time::sleep;
 use tracing::Instrument as _;
+use truthcoin_dc::state::channels::{Party, payout_outpoint};
 use truthcoin_dc::types::{
     Address, GetAddress as _, GetValue as _, OutPoint, OutputContent,
     ShareDelta, TxData, Votecoin,
     authorization::{Dst, Signature},
+    channel::{
+        ChannelBalance, ChannelId, ChannelState, ChannelStateType, ChannelTrade,
+    },
 };
 use truthcoin_dc_app_rpc_api::{
+    channels::{ChannelCloseRequest, ChannelOpenRequest},
     markets::{
         BallotItem, CreateTradeRequest, DecisionClaimItem,
         DecisionClaimRequest, DecisionContentInfo, DecisionFilter,
         DecisionState, DimensionInput, MarketBuyRequest, MarketCreateRequest,
-        MarketSellRequest, MarketStatus, MarketTradeRequest, VoteFilter,
+        MarketSellRequest, MarketSendSharesRequest, MarketStatus,
+        MarketTradeRequest, VoteFilter,
     },
     node::{PrivateRpcClient as _, RpcClient as _},
     wallet::RpcClient as _,
@@ -45,6 +51,9 @@ mod expected {
     /// D3: All vote 0.0 → 0.0
     /// D4: All vote 0.0 → 0.0
     pub const OUTCOMES: [f64; 4] = [1.0, 0.5, 0.0, 0.0];
+
+    /// Step fee of the first four markets, set apart from the default
+    pub const STEP_FEE_SATS: u64 = 25;
 
     /// Voter 2 is the dissenter (0-indexed) - voted 1.0 on D2 when consensus is 0.5
     pub const DISSENTER_INDEX: usize = 2;
@@ -594,6 +603,262 @@ async fn listing_payout(
         block_hash = block.and_then(|block| block.header.prev_side_hash);
     }
     anyhow::bail!("No block paid out the listing fee pool of period {period}")
+}
+
+/// `funder` builds and funds a channel opening; `hub`, party 0, signs once
+/// as the actor to put its shares in; `funder` sends it
+async fn open_channel(
+    funder: &PostSetup,
+    hub: &PostSetup,
+    market_id: &str,
+    parties: [Address; 2],
+    opening: [ChannelBalance; 2],
+) -> anyhow::Result<ChannelId> {
+    let built = funder
+        .rpc_client
+        .channel_open(ChannelOpenRequest {
+            market_id: market_id.to_owned(),
+            parties,
+            opening: opening.clone(),
+            window: 6,
+            fee_rate: None,
+        })
+        .await?;
+    anyhow::ensure!(built.txid.is_none());
+    let [hub_balance, _] = opening;
+    // The opening may spend the change of one sent moments ago, which the
+    // hub must first hear of
+    let mut attempts = 0;
+    let actor_proof = loop {
+        let signed = hub
+            .rpc_client
+            .channel_sign_actor(
+                built.transaction.clone(),
+                parties[0],
+                hub_balance.clone(),
+            )
+            .await;
+        match signed {
+            Ok(actor_proof) => break actor_proof,
+            Err(_) if attempts < 20 => {
+                attempts += 1;
+                sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    funder
+        .rpc_client
+        .channel_send_open(built.channel_id, actor_proof)
+        .await?;
+    Ok(built.channel_id)
+}
+
+/// Off chain, one trade and its lock-in: both wallets sign and keep
+/// `traded` and then `locked_in`, the customer first
+async fn trade_with_lock_in(
+    hub: &PostSetup,
+    customer: &PostSetup,
+    parties: [Address; 2],
+    traded: ChannelState,
+    locked_in: ChannelState,
+) -> anyhow::Result<()> {
+    let [hub_address, customer_address] = parties;
+    let (hub, customer) = (&hub.rpc_client, &customer.rpc_client);
+    let signed = customer
+        .channel_sign(traded.clone(), customer_address)
+        .await?;
+    hub.channel_store(signed).await?;
+    for state in [traded, locked_in.clone()] {
+        let signed = hub.channel_sign(state, hub_address).await?;
+        customer.channel_store(signed).await?;
+    }
+    let signed = customer.channel_sign(locked_in, customer_address).await?;
+    hub.channel_store(signed).await?;
+    Ok(())
+}
+
+/// The chain as it stood when a balance was read
+struct BalancePoint {
+    blocks: u32,
+    utxos: Vec<truthcoin_dc::types::PointedOutput>,
+    /// Mempool transactions, whose fees the balance already reflected
+    pending: Vec<truthcoin_dc::types::Txid>,
+}
+
+impl BalancePoint {
+    async fn now(issuer: &PostSetup) -> anyhow::Result<Self> {
+        Ok(Self {
+            blocks: issuer.rpc_client.getblockcount().await?,
+            utxos: issuer.rpc_client.list_utxos().await?,
+            pending: issuer
+                .rpc_client
+                .list_mempool()
+                .await?
+                .into_iter()
+                .map(|tx| tx.txid)
+                .collect(),
+        })
+    }
+}
+
+/// The channel payouts that blocks created since the chain had `from_blocks`
+/// blocks, by outpoint. A payout is a coin its owner may have spent since.
+async fn channel_payouts(
+    issuer: &PostSetup,
+    from_blocks: u32,
+) -> anyhow::Result<HashMap<OutPoint, u64>> {
+    use truthcoin_dc::types::state::MarketUtxoReason;
+
+    let mut payouts = HashMap::new();
+    for height in from_blocks..issuer.rpc_client.getblockcount().await? {
+        let hash =
+            issuer.rpc_client.get_block_hash(height).await?.ok_or_else(
+                || anyhow::anyhow!("no block at height {height}"),
+            )?;
+        payouts.extend(
+            issuer
+                .rpc_client
+                .get_block_index(hash)
+                .await?
+                .market_creates
+                .into_iter()
+                .filter(|utxo| utxo.reason == MarketUtxoReason::ChannelPayout)
+                .map(|utxo| (utxo.outpoint, utxo.output.get_value().to_sat())),
+        );
+    }
+    Ok(payouts)
+}
+
+/// What channels moved in and out of a wallet's balance since `since`: the
+/// payouts its addresses received in blocks, less the miner fees its coins
+/// paid for channel transactions that were not yet in the mempool then
+async fn channel_net(
+    issuer: &PostSetup,
+    since: &BalancePoint,
+    wallet: &[Address],
+) -> anyhow::Result<i64> {
+    use jsonrpsee::{core::client::ClientT as _, rpc_params};
+    use truthcoin_dc::types::{Block, state::MarketUtxoReason};
+
+    let mut outputs: HashMap<OutPoint, truthcoin_dc::types::Output> = since
+        .utxos
+        .iter()
+        .map(|utxo| (utxo.outpoint, utxo.output.clone()))
+        .collect();
+    let blocks = issuer.rpc_client.getblockcount().await?;
+    let mut net = 0i64;
+    for height in since.blocks..blocks {
+        let hash =
+            issuer.rpc_client.get_block_hash(height).await?.ok_or_else(
+                || anyhow::anyhow!("no block at height {height}"),
+            )?;
+        let block: Block = issuer
+            .rpc_client
+            .request("get_block", rpc_params![hash, false])
+            .await?;
+        for tx in &block.body.transactions {
+            let is_channel_tx = matches!(
+                tx.data,
+                Some(
+                    TxData::ChannelOpen { .. }
+                        | TxData::ChannelClose { .. }
+                        | TxData::ChannelPunish { .. }
+                )
+            );
+            let spent: Option<Vec<_>> = tx
+                .inputs
+                .iter()
+                .map(|(outpoint, _)| outputs.get(outpoint))
+                .collect();
+            if is_channel_tx
+                && !since.pending.contains(&tx.txid())
+                && let Some(spent) = spent
+                && spent.iter().all(|coin| wallet.contains(&coin.address))
+            {
+                let value = |coins: &mut dyn Iterator<
+                    Item = &truthcoin_dc::types::Output,
+                >| {
+                    coins
+                        .map(|coin| coin.get_value().to_sat() as i64)
+                        .sum::<i64>()
+                };
+                net -= value(&mut spent.into_iter())
+                    - value(&mut tx.outputs.iter());
+            }
+            outputs.extend(tx.outputs_by_outpoint());
+        }
+        net += issuer
+            .rpc_client
+            .get_block_index(hash)
+            .await?
+            .market_creates
+            .iter()
+            .filter(|utxo| {
+                utxo.reason == MarketUtxoReason::ChannelPayout
+                    && wallet.contains(&utxo.output.address)
+            })
+            .map(|utxo| utxo.output.get_value().to_sat() as i64)
+            .sum::<i64>();
+    }
+    Ok(net)
+}
+
+/// Shares of outcome 0 that an address holds in a market
+async fn outcome_shares(
+    node: &PostSetup,
+    address: Address,
+    market_id: &str,
+) -> anyhow::Result<i64> {
+    Ok(market_holdings(node, address, market_id)
+        .await?
+        .get(&0)
+        .copied()
+        .unwrap_or(0))
+}
+
+/// The number and the poster of a channel's pending close
+async fn pending_close(
+    node: &PostSetup,
+    channel_id: ChannelId,
+) -> anyhow::Result<Option<(u64, Party)>> {
+    Ok(node
+        .rpc_client
+        .channel_get(channel_id)
+        .await?
+        .and_then(|channel| channel.pending)
+        .map(|pending| (pending.number, pending.poster)))
+}
+
+/// `closer` pays out the other party's pending post, or is refused
+async fn accept_post(
+    node: &PostSetup,
+    channel_id: ChannelId,
+    closer: Address,
+    accept: bool,
+) -> anyhow::Result<()> {
+    node.rpc_client
+        .channel_close(ChannelCloseRequest {
+            channel_id,
+            closer,
+            state: None,
+            accept,
+            fee_rate: None,
+        })
+        .await?;
+    Ok(())
+}
+
+/// The record the wallet of `node` keeps for a party of a channel
+async fn channel_record(
+    node: &PostSetup,
+    channel_id: ChannelId,
+    party: Address,
+) -> anyhow::Result<truthcoin_dc::types::channel::ChannelRecord> {
+    node.rpc_client
+        .channel_record(channel_id, party)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no channel record"))
 }
 
 /// Shares an address holds in each outcome of a market
@@ -1209,7 +1474,7 @@ async fn roundtrip_task_inner(
             dimensions: vec![DimensionInput::Existing { id: decision_id }],
             beta,
             trading_fee: Some(0.005),
-            step_fee_sats: None,
+            step_fee_sats: Some(expected::STEP_FEE_SATS),
             initial_liquidity,
             tx_pow_hash_selector: None,
             tx_pow_ordering: None,
@@ -1673,9 +1938,195 @@ async fn roundtrip_task_inner(
         }
     }
 
+    // A holder sends shares to another wallet in the next block, and the
+    // market keeps its step fee
+    const SENT_SHARES: u64 = 1_000;
+    let send_market = &market_ids[0];
+    let mut share_sender = None;
+    for address in truthcoin_nodes
+        .voter_0
+        .rpc_client
+        .get_wallet_addresses()
+        .await?
+    {
+        let held =
+            market_holdings(&truthcoin_nodes.issuer, address, send_market)
+                .await?
+                .get(&0)
+                .copied()
+                .unwrap_or(0);
+        if held > 0 {
+            share_sender = Some((address, held));
+            break;
+        }
+    }
+    let (share_sender, shares_held) = share_sender
+        .ok_or_else(|| anyhow::anyhow!("voter 0 holds no shares to send"))?;
+    let share_dest =
+        truthcoin_nodes.voter_4.rpc_client.get_new_address().await?;
+    let send_shares = |shares| {
+        truthcoin_nodes.voter_0.rpc_client.market_send_shares(
+            MarketSendSharesRequest {
+                market_id: send_market.clone(),
+                outcome_index: 0,
+                shares,
+                sender: share_sender,
+                dest: share_dest,
+                fee_rate: None,
+            },
+        )
+    };
+    assert!(send_shares(shares_held as u64 + 1).await.is_err());
+    send_shares(SENT_SHARES).await?;
+
+    // In that block the issuer also funds five channels with the same
+    // holder, who signs once as the actor for each to put shares in. One is
+    // traded in and closed together; one is posted and replaced; one is
+    // punished for a stale post; one carries an unsigned proposal; one stays
+    // open until its market settles. The wallets' watchers send the
+    // answers; the test sends none of them.
+    const CHANNEL_SHARES: u64 = 1_000;
+    const CHANNEL_SATS: [u64; 2] = [2_000, 13_000];
+    const CHANNEL_TRADES: u64 = 3;
+    const TRADE_SHARES: u64 = 100;
+    const TRADE_SATS: u64 = 300;
+    anyhow::ensure!(shares_held as u64 >= SENT_SHARES + 5 * CHANNEL_SHARES);
+    let send_market_data = truthcoin_nodes
+        .issuer
+        .rpc_client
+        .market_get(send_market.clone())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Market not found"))?;
+    let step_fee_sats = send_market_data.step_fee_sats;
+    anyhow::ensure!(step_fee_sats == expected::STEP_FEE_SATS);
+    let channel_balances = |hub_sats, customer_sats, customer_shares| {
+        let shares = |held| {
+            let mut shares = vec![0; send_market_data.outcomes.len()];
+            shares[0] = held;
+            shares
+        };
+        [
+            ChannelBalance {
+                sats: hub_sats,
+                shares: shares(CHANNEL_SHARES - customer_shares),
+            },
+            ChannelBalance {
+                sats: customer_sats,
+                shares: shares(customer_shares),
+            },
+        ]
+    };
+    let channel_opening =
+        || channel_balances(CHANNEL_SATS[0], CHANNEL_SATS[1], 0);
+    // After `number / 2` trades, with the customer bearing the step fees
+    let channel_state = |channel_id, number: u64, r#type| {
+        let trades = number / 2;
+        ChannelState {
+            channel_id,
+            number,
+            r#type,
+            balances: channel_balances(
+                CHANNEL_SATS[0] + TRADE_SATS * trades,
+                CHANNEL_SATS[1]
+                    - TRADE_SATS * trades
+                    - step_fee_sats * (number - 1),
+                TRADE_SHARES * trades,
+            ),
+        }
+    };
+
+    // The hub signs only for the balance it agreed to, and an opening is
+    // sent only for the channel it was built for
+    let mut channels = Vec::new();
+    let traded_customer =
+        truthcoin_nodes.issuer.rpc_client.get_new_address().await?;
+    let built = truthcoin_nodes
+        .issuer
+        .rpc_client
+        .channel_open(ChannelOpenRequest {
+            market_id: send_market.clone(),
+            parties: [share_sender, traded_customer],
+            opening: channel_opening(),
+            window: 6,
+            fee_rate: None,
+        })
+        .await?;
+    anyhow::ensure!(built.txid.is_none());
+    let [hub_opening, customer_opening] = channel_opening();
+    assert!(
+        truthcoin_nodes
+            .voter_0
+            .rpc_client
+            .channel_sign_actor(
+                built.transaction.clone(),
+                share_sender,
+                customer_opening,
+            )
+            .await
+            .is_err()
+    );
+    let actor_proof = truthcoin_nodes
+        .voter_0
+        .rpc_client
+        .channel_sign_actor(built.transaction, share_sender, hub_opening)
+        .await?;
+    assert!(
+        truthcoin_nodes
+            .issuer
+            .rpc_client
+            .channel_send_open(ChannelId([0; 20]), actor_proof.clone())
+            .await
+            .is_err()
+    );
+    truthcoin_nodes
+        .issuer
+        .rpc_client
+        .channel_send_open(built.channel_id, actor_proof)
+        .await?;
+    channels.push((built.channel_id, traded_customer));
+    for _ in 0..4 {
+        let customer =
+            truthcoin_nodes.issuer.rpc_client.get_new_address().await?;
+        let channel_id = open_channel(
+            &truthcoin_nodes.issuer,
+            &truthcoin_nodes.voter_0,
+            send_market,
+            [share_sender, customer],
+            channel_opening(),
+        )
+        .await?;
+        channels.push((channel_id, customer));
+    }
+    let [
+        (traded_id, traded_customer),
+        (replaced_id, replaced_customer),
+        (stale_id, stale_customer),
+        (proposal_id, proposal_customer),
+        (settling_id, settling_customer),
+    ] = channels[..]
+    else {
+        anyhow::bail!("expected five channels");
+    };
+    // A close or a punish spends confirmed coins only, so the issuer splits
+    // off a coin for each one it sends in a block
+    let mut issuer_coins = std::collections::BTreeMap::new();
+    for _ in 0..6 {
+        let address =
+            truthcoin_nodes.issuer.rpc_client.get_new_address().await?;
+        issuer_coins.insert(address, 50_000);
+    }
+    truthcoin_nodes
+        .issuer
+        .rpc_client
+        .create_transfer_many(
+            truthcoin_dc::types::wallet::TransferDests(issuer_coins),
+            None,
+        )
+        .await?;
+
     const OFFER_AMOUNT: Votecoin = Votecoin(10_000);
     const OFFER_PRICE_SATS: u64 = 100_000;
-    for (seller, seller_addr, buyer, buyer_addr) in [
+    for (round, (seller, seller_addr, buyer, buyer_addr)) in [
         (
             &truthcoin_nodes.voter_0,
             voter_addr_0,
@@ -1688,7 +2139,181 @@ async fn roundtrip_task_inner(
             &truthcoin_nodes.voter_0,
             voter_addr_0,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if round == 1 {
+            // The channels are open. Off chain, the issuer buys shares from
+            // voter 0: three times in the first channel and once in each
+            // other, every trade with its lock-in.
+            let hub = &truthcoin_nodes.voter_0.rpc_client;
+            let customer = &truthcoin_nodes.issuer.rpc_client;
+            for ((channel_id, channel_customer), trades) in
+                channels.iter().zip([CHANNEL_TRADES, 1, 1, 1, 1])
+            {
+                for trade in 1..=trades {
+                    // The wallet proposes the states the test expects
+                    let proposal = customer
+                        .channel_propose(
+                            *channel_id,
+                            *channel_customer,
+                            ChannelTrade {
+                                outcome_index: 0,
+                                shares: TRADE_SHARES as i64,
+                                sats: TRADE_SATS as i64,
+                                fee_payer: *channel_customer,
+                            },
+                        )
+                        .await?;
+                    let expected = |number| {
+                        channel_state(
+                            *channel_id,
+                            number,
+                            ChannelStateType::Update,
+                        )
+                    };
+                    anyhow::ensure!(proposal.update == expected(2 * trade));
+                    anyhow::ensure!(
+                        proposal.lock_in == expected(2 * trade + 1)
+                    );
+                    trade_with_lock_in(
+                        &truthcoin_nodes.voter_0,
+                        &truthcoin_nodes.issuer,
+                        [share_sender, *channel_customer],
+                        proposal.update,
+                        proposal.lock_in,
+                    )
+                    .await?;
+                }
+            }
+            let last = 2 * CHANNEL_TRADES + 1;
+            anyhow::ensure!(
+                hub.channel_list(Some(share_sender)).await?.len() == 5
+            );
+            // The issuer's wallet lists its side of each channel, and
+            // forgets none that is open
+            let own = customer.channel_list_mine().await?;
+            anyhow::ensure!(
+                own.pending_opens.is_empty() && own.channels.len() == 5
+            );
+            anyhow::ensure!(own.channels.iter().all(|own| {
+                let expected =
+                    if own.channel_id == traded_id { last } else { 3 };
+                own.channel.is_some()
+                    && own.agreed.as_ref().map(|agreed| agreed.number)
+                        == Some(expected)
+            }));
+            assert!(customer.channel_forget(traded_id).await.is_err());
+            let traded_record = channel_record(
+                &truthcoin_nodes.issuer,
+                traded_id,
+                traded_customer,
+            )
+            .await?;
+            anyhow::ensure!(traded_record.highest_signed() == last);
+            anyhow::ensure!(
+                traded_record
+                    .held
+                    .iter()
+                    .map(|held| held.state.number)
+                    .eq([last, last - 1])
+            );
+            assert!(
+                hub.channel_sign(
+                    channel_state(
+                        traded_id,
+                        last + 2,
+                        ChannelStateType::Update
+                    ),
+                    share_sender,
+                )
+                .await
+                .is_err()
+            );
+
+            // A proposal that leaves voter 0 only the reserve: voter 0 keeps
+            // it and does not sign it
+            let mut proposal =
+                channel_state(proposal_id, 4, ChannelStateType::Update);
+            let [hub_balance, customer_balance] = &mut proposal.balances;
+            customer_balance.sats += hub_balance.sats - 1_000;
+            hub_balance.sats = 1_000;
+            let signed_proposal =
+                customer.channel_sign(proposal, proposal_customer).await?;
+            anyhow::ensure!(!hub.channel_store(signed_proposal).await?);
+
+            // The stale post: the issuer signed state 3 and posts the
+            // opening. Its wallet refuses, so the transaction is built by
+            // hand, before the wallet spends any coin in this block.
+            let close = |channel_id, closer, state| {
+                customer.channel_close(ChannelCloseRequest {
+                    channel_id,
+                    closer,
+                    state,
+                    accept: false,
+                    fee_rate: None,
+                })
+            };
+            assert!(close(stale_id, stale_customer, None).await.is_err());
+            customer.refresh_wallet().await?;
+            let coin = customer
+                .get_wallet_utxos()
+                .await?
+                .into_iter()
+                .filter(|utxo| {
+                    matches!(utxo.outpoint, OutPoint::Regular { .. })
+                        && utxo.output.content.is_value()
+                })
+                .max_by_key(|utxo| utxo.output.get_value())
+                .ok_or_else(|| anyhow::anyhow!("the issuer holds no coin"))?;
+            let stale_post = truthcoin_dc::types::Transaction {
+                inputs: vec![(coin.outpoint, truthcoin_dc::types::hash(&coin))]
+                    .into(),
+                outputs: vec![truthcoin_dc::types::Output {
+                    address: coin.output.address,
+                    content: OutputContent::Value(
+                        coin.output.get_value()
+                            - bitcoin::Amount::from_sat(2_000),
+                    ),
+                }]
+                .into(),
+                data: Some(TxData::ChannelClose {
+                    channel_id: stale_id,
+                    closer: stale_customer,
+                    state: None,
+                }),
+                ..Default::default()
+            };
+            customer.sign_transaction(stale_post, Some(true)).await?;
+
+            // The first channel closes together: voter 0 signs a close of
+            // the last state and the issuer puts it on chain
+            let signed_close = hub
+                .channel_sign(
+                    channel_state(traded_id, last, ChannelStateType::Close),
+                    share_sender,
+                )
+                .await?;
+            close(traded_id, traded_customer, Some(signed_close)).await?;
+            // Two honest posts, each one behind what the issuer signed. The
+            // first will be replaced by voter 0's watcher, which also holds
+            // state 3. The second must not be: the only higher state voter
+            // 0 holds there is the proposal it never signed.
+            for (channel_id, party, number) in [
+                (replaced_id, replaced_customer, 2),
+                (proposal_id, proposal_customer, 3),
+            ] {
+                let held =
+                    channel_record(&truthcoin_nodes.issuer, channel_id, party)
+                        .await?
+                        .held
+                        .into_iter()
+                        .find(|held| held.state.number == number)
+                        .ok_or_else(|| anyhow::anyhow!("state is not held"))?;
+                close(channel_id, party, Some(held)).await?;
+            }
+        }
         let seller_votecoin_before =
             seller.rpc_client.votecoin_balance(seller_addr).await?;
         let buyer_votecoin_before =
@@ -1776,6 +2401,90 @@ async fn roundtrip_task_inner(
         );
     }
     tracing::info!("✓ Votecoin offers taken between voters");
+
+    anyhow::ensure!(
+        outcome_shares(&truthcoin_nodes.issuer, share_sender, send_market)
+            .await?
+            == shares_held
+                - (SENT_SHARES
+                    + TRADE_SHARES * CHANNEL_TRADES
+                    + 4 * CHANNEL_SHARES) as i64
+    );
+    anyhow::ensure!(
+        outcome_shares(&truthcoin_nodes.issuer, traded_customer, send_market)
+            .await?
+            == (TRADE_SHARES * CHANNEL_TRADES) as i64
+    );
+    anyhow::ensure!(
+        outcome_shares(&truthcoin_nodes.issuer, share_dest, send_market)
+            .await?
+            == SENT_SHARES as i64
+    );
+    let market_fee_sats = |utxos: &[truthcoin_dc::types::PointedOutput]| {
+        utxo_verification::get_market_author_fee_utxos(utxos)
+            .get(send_market)
+            .map_or(0, |(_, amount)| *amount)
+    };
+    let utxo_sats = |utxos: &[truthcoin_dc::types::PointedOutput],
+                     outpoint: OutPoint| {
+        utxos
+            .iter()
+            .find(|utxo| utxo.outpoint == outpoint)
+            .map(|utxo| utxo.output.get_value().to_sat())
+    };
+    let posted_fee_sats =
+        market_fee_sats(&truthcoin_nodes.issuer.rpc_client.list_utxos().await?);
+    anyhow::ensure!(
+        posted_fee_sats
+            == post_trade_fee_utxos
+                .get(send_market)
+                .map_or(0, |(_, amount)| *amount)
+                + step_fee_sats * (1 + 2 * CHANNEL_TRADES)
+    );
+
+    // The first channel is closed, three posts are on chain, and the last
+    // channel is untouched
+    for (channel_id, number) in
+        [(replaced_id, 2), (stale_id, 1), (proposal_id, 3)]
+    {
+        anyhow::ensure!(
+            pending_close(&truthcoin_nodes.issuer, channel_id).await?
+                == Some((number, Party::One))
+        );
+    }
+    let open_channels = truthcoin_nodes
+        .issuer
+        .rpc_client
+        .channel_list(Some(share_sender))
+        .await?;
+    anyhow::ensure!(open_channels.len() == 4);
+    let settling_channel = open_channels
+        .iter()
+        .find(|channel| channel.channel_id == settling_id)
+        .ok_or_else(|| anyhow::anyhow!("the last channel is not open"))?;
+    anyhow::ensure!(settling_channel.channel.pending.is_none());
+    let reserve_sats = settling_channel.channel.reserve_sats;
+    // Shares cannot be sent to a channel, and a stranger cannot track one
+    assert!(
+        truthcoin_nodes
+            .voter_0
+            .rpc_client
+            .market_send_shares(MarketSendSharesRequest {
+                market_id: send_market.clone(),
+                outcome_index: 0,
+                shares: 1,
+                sender: share_sender,
+                dest: Address(settling_id.0),
+                fee_rate: None,
+            })
+            .await
+            .is_err()
+    );
+    let posted_blocks =
+        truthcoin_nodes.issuer.rpc_client.getblockcount().await?;
+    let posted_hub_shares =
+        outcome_shares(&truthcoin_nodes.issuer, share_sender, send_market)
+            .await?;
 
     let current_height =
         truthcoin_nodes.issuer.rpc_client.getblockcount().await?;
@@ -1947,6 +2656,9 @@ async fn roundtrip_task_inner(
     for voter in voters {
         pre_ballot_balances.push(voter.rpc_client.balance().await?.total);
     }
+    // Voter 0's watcher answers channel posts during these blocks, which
+    // moves its balance too: the fee checks below take that out exactly
+    let ballot_point = BalancePoint::now(&truthcoin_nodes.issuer).await?;
 
     assert!(
         voters[0]
@@ -2048,11 +2760,62 @@ async fn roundtrip_task_inner(
         .create_transfer(issuer_voter_address, 100_000, None)
         .await?;
     let mut sealed_balances = Vec::new();
-    for (voter, pre_balance) in voters.iter().zip(&pre_ballot_balances) {
+    for (index, (voter, pre_balance)) in
+        voters.iter().zip(&pre_ballot_balances).enumerate()
+    {
         let balance = voter.rpc_client.balance().await?.total;
-        anyhow::ensure!(balance < *pre_balance, "a ballot pays its fee");
+        let from_channels = if index == 0 {
+            channel_net(
+                &truthcoin_nodes.issuer,
+                &ballot_point,
+                &voter.rpc_client.get_wallet_addresses().await?,
+            )
+            .await?
+        } else {
+            0
+        };
+        anyhow::ensure!(
+            balance.to_sat() as i64 - from_channels
+                < pre_balance.to_sat() as i64,
+            "a ballot pays its fee"
+        );
         sealed_balances.push(balance);
     }
+    let sealed_point = BalancePoint::now(&truthcoin_nodes.issuer).await?;
+
+    // In that block voter 0's watcher punished the stale post and replaced
+    // the first honest post with state 3. It left the second alone: the
+    // only higher state it holds there is the proposal it never signed.
+    anyhow::ensure!(
+        pending_close(&truthcoin_nodes.issuer, stale_id)
+            .await?
+            .is_none()
+    );
+    anyhow::ensure!(
+        pending_close(&truthcoin_nodes.issuer, replaced_id).await?
+            == Some((3, Party::Zero))
+    );
+    anyhow::ensure!(
+        pending_close(&truthcoin_nodes.issuer, proposal_id).await?
+            == Some((3, Party::One))
+    );
+    // No watcher accepts a post. Each side accepts the other's here, and
+    // must say so, having signed state 3.
+    let issuer = &truthcoin_nodes.issuer;
+    let voter_0 = &truthcoin_nodes.voter_0;
+    assert!(
+        accept_post(issuer, replaced_id, replaced_customer, false)
+            .await
+            .is_err()
+    );
+    accept_post(issuer, replaced_id, replaced_customer, true).await?;
+    assert!(
+        accept_post(voter_0, proposal_id, share_sender, false)
+            .await
+            .is_err()
+    );
+    accept_post(voter_0, proposal_id, share_sender, true).await?;
+    sleep(std::time::Duration::from_secs(2)).await;
 
     tracing::info!("✓ Phase 6: Sealed ballots committed");
 
@@ -2112,6 +2875,98 @@ async fn roundtrip_task_inner(
     for market in truthcoin_nodes.issuer.rpc_client.market_list().await? {
         anyhow::ensure!(market.state == MarketStatus::Trading);
     }
+
+    // The punished and the two accepted channels have paid out, before the
+    // market settles
+    let watched_utxos = truthcoin_nodes.issuer.rpc_client.list_utxos().await?;
+    let watched_payouts =
+        channel_payouts(&truthcoin_nodes.issuer, posted_blocks).await?;
+    let paid_to = |channel_id, party| {
+        watched_payouts
+            .get(&payout_outpoint(&channel_id, party))
+            .copied()
+    };
+    for channel_id in [replaced_id, stale_id, proposal_id] {
+        anyhow::ensure!(
+            truthcoin_nodes
+                .issuer
+                .rpc_client
+                .channel_get(channel_id)
+                .await?
+                .is_none(),
+            "channel {channel_id} is still open"
+        );
+    }
+    let channel_total = CHANNEL_SATS[0] + CHANNEL_SATS[1];
+    anyhow::ensure!(
+        paid_to(stale_id, Party::Zero) == Some(channel_total - reserve_sats)
+    );
+    anyhow::ensure!(paid_to(stale_id, Party::One).is_none());
+    for channel_id in [replaced_id, proposal_id] {
+        anyhow::ensure!(
+            paid_to(channel_id, Party::Zero)
+                == Some(CHANNEL_SATS[0] + TRADE_SATS)
+        );
+        anyhow::ensure!(
+            paid_to(channel_id, Party::One)
+                == Some(CHANNEL_SATS[1] - TRADE_SATS - 2 * step_fee_sats)
+        );
+    }
+    anyhow::ensure!(
+        market_fee_sats(&watched_utxos)
+            == posted_fee_sats + reserve_sats + 4 * step_fee_sats
+    );
+    for (address, shares) in [
+        (replaced_customer, TRADE_SHARES),
+        (proposal_customer, TRADE_SHARES),
+        (stale_customer, 0),
+        (Address(settling_id.0), CHANNEL_SHARES),
+    ] {
+        anyhow::ensure!(
+            outcome_shares(&truthcoin_nodes.issuer, address, send_market)
+                .await?
+                == shares as i64
+        );
+    }
+    anyhow::ensure!(
+        outcome_shares(&truthcoin_nodes.issuer, share_sender, send_market)
+            .await?
+            == posted_hub_shares
+                + (3 * CHANNEL_SHARES - 2 * TRADE_SHARES) as i64
+    );
+    // The channel payouts moved shares after the settlement snapshot, and
+    // the open channel holds shares like any address: take that market's
+    // positions again
+    pre_settlement_positions.retain(|(market_id, ..)| market_id != send_market);
+    let mut send_market_holders = vec![Address(settling_id.0)];
+    for node in [
+        &truthcoin_nodes.issuer,
+        &truthcoin_nodes.voter_0,
+        &truthcoin_nodes.voter_1,
+        &truthcoin_nodes.voter_2,
+        &truthcoin_nodes.voter_3,
+        &truthcoin_nodes.voter_4,
+        &truthcoin_nodes.voter_5,
+    ] {
+        send_market_holders
+            .extend(node.rpc_client.get_wallet_addresses().await?);
+    }
+    for holder in send_market_holders {
+        for (outcome_index, shares) in
+            market_holdings(&truthcoin_nodes.issuer, holder, send_market)
+                .await?
+        {
+            if shares > 0 {
+                pre_settlement_positions.push((
+                    send_market.clone(),
+                    holder,
+                    outcome_index,
+                    shares,
+                ));
+            }
+        }
+    }
+    tracing::info!("✓ Channels replaced, accepted and punished by watchers");
     truthcoin_nodes
         .sync_to_issuer_tip(&truthcoin_nodes.voter_0)
         .await?;
@@ -2156,9 +3011,23 @@ async fn roundtrip_task_inner(
             .is_err()
     );
     truthcoin_nodes.wait_for_reveals(voters.len()).await?;
-    for (voter, sealed_balance) in voters.iter().zip(&sealed_balances) {
+    for (index, (voter, sealed_balance)) in
+        voters.iter().zip(&sealed_balances).enumerate()
+    {
+        let balance = voter.rpc_client.balance().await?.total;
+        let from_channels = if index == 0 {
+            channel_net(
+                &truthcoin_nodes.issuer,
+                &sealed_point,
+                &voter.rpc_client.get_wallet_addresses().await?,
+            )
+            .await?
+        } else {
+            0
+        };
         anyhow::ensure!(
-            voter.rpc_client.balance().await?.total < *sealed_balance,
+            balance.to_sat() as i64 - from_channels
+                < sealed_balance.to_sat() as i64,
             "a reveal pays its fee"
         );
     }
@@ -2923,6 +3792,64 @@ async fn roundtrip_task_inner(
     let bin_dec_30 = market_d_response.claimed_decisions[0].id.clone();
     let bin_dec_31 = market_d_response.claimed_decisions[1].id.clone();
 
+    // The channel that stayed open across settlement holds its market's
+    // payout. Voter 0 signs a close, and the issuer puts it on chain.
+    let settled_channel = truthcoin_nodes
+        .issuer
+        .rpc_client
+        .channel_get(settling_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the settled channel is gone"))?;
+    // The channel holds shares of outcome 0 only, which redeem at the
+    // price the market resolved that outcome to: one payout, or none
+    let outcome_price = truthcoin_nodes
+        .issuer
+        .rpc_client
+        .market_get(send_market.clone())
+        .await?
+        .and_then(|market| market.resolution)
+        .ok_or_else(|| anyhow::anyhow!("the market has not resolved"))?
+        .winning_outcomes
+        .iter()
+        .find(|outcome| outcome.outcome_index == 0)
+        .map_or(0.0, |outcome| outcome.price);
+    let settlement_paid = (CHANNEL_SHARES as f64 * outcome_price) as u64;
+    let settled_utxos = truthcoin_nodes.issuer.rpc_client.list_utxos().await?;
+    let recorded: Vec<u64> = settled_channel
+        .settled
+        .iter()
+        .map(|paid| paid.sats)
+        .collect();
+    anyhow::ensure!(
+        recorded
+            == Vec::from_iter((settlement_paid > 0).then_some(settlement_paid)),
+        "the channel recorded {recorded:?} of {settlement_paid} sats paid"
+    );
+    for paid in &settled_channel.settled {
+        anyhow::ensure!(
+            utxo_sats(&settled_utxos, paid.outpoint) == Some(paid.sats)
+        );
+    }
+    let signed_close = truthcoin_nodes
+        .voter_0
+        .rpc_client
+        .channel_sign(
+            channel_state(settling_id, 3, ChannelStateType::Close),
+            share_sender,
+        )
+        .await?;
+    truthcoin_nodes
+        .issuer
+        .rpc_client
+        .channel_close(ChannelCloseRequest {
+            channel_id: settling_id,
+            closer: settling_customer,
+            state: Some(signed_close),
+            accept: false,
+            fee_rate: None,
+        })
+        .await?;
+
     sleep(std::time::Duration::from_secs(2)).await;
     truthcoin_nodes
         .issuer
@@ -2930,6 +3857,37 @@ async fn roundtrip_task_inner(
         .await?;
     sleep(std::time::Duration::from_secs(2)).await;
     truthcoin_nodes.issuer.rpc_client.refresh_wallet().await?;
+
+    anyhow::ensure!(
+        truthcoin_nodes
+            .issuer
+            .rpc_client
+            .channel_get(settling_id)
+            .await?
+            .is_none()
+    );
+    let closed_utxos = truthcoin_nodes.issuer.rpc_client.list_utxos().await?;
+    for paid in &settled_channel.settled {
+        anyhow::ensure!(utxo_sats(&closed_utxos, paid.outpoint).is_none());
+    }
+    let hub_part =
+        settlement_paid * (CHANNEL_SHARES - TRADE_SHARES) / CHANNEL_SHARES;
+    anyhow::ensure!(
+        utxo_sats(&closed_utxos, payout_outpoint(&settling_id, Party::Zero))
+            == Some(CHANNEL_SATS[0] + TRADE_SATS + hub_part)
+    );
+    anyhow::ensure!(
+        utxo_sats(&closed_utxos, payout_outpoint(&settling_id, Party::One))
+            == Some(
+                CHANNEL_SATS[1] - TRADE_SATS - 2 * step_fee_sats
+                    + settlement_paid
+                    - hub_part
+            )
+    );
+    anyhow::ensure!(market_fee_sats(&closed_utxos) == 0);
+    tracing::info!(
+        "✓ Channel closed after settlement with {settlement_paid} sats paid"
+    );
 
     // ------ Block 2: E, G, H, I, J (use Block 1 decisions) ------
 
