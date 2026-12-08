@@ -214,6 +214,14 @@ fn watch_channels(
     fee_rate: u64,
 ) -> Result<(), Error> {
     let options = spend_options(node, spend_zero_conf_change)?;
+    for (channel_id, address) in
+        wallet.discover_channels(&node.get_channels(None)?)?
+    {
+        tracing::info!(
+            "Channel {channel_id}: found on chain for {address}, which has \
+             no record of it. It can leave the channel but not trade in it."
+        );
+    }
     for (channel_id, address, record) in wallet.channel_records()? {
         if let Err(err) = answer_channel(
             node, wallet, options, fee_rate, channel_id, address, &record,

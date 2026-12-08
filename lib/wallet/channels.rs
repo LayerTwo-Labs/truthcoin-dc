@@ -30,6 +30,15 @@ pub enum Refusal {
     NotAParty,
     #[error("the wallet has no record of this channel for this party")]
     NoRecord,
+    #[error(
+        "the record of this channel was restored, so this party neither \
+         signs nor posts"
+    )]
+    Restored,
+    #[error("the wallet has a record of this channel that was not restored")]
+    RecordExists,
+    #[error("the record holds a state the other party did not sign")]
+    BadRecord,
     #[error("this party signed a close of the channel")]
     SignedClose,
     #[error("this party posted a state of the channel")]
@@ -354,6 +363,93 @@ impl Wallet {
         Ok(())
     }
 
+    /// Start a restored record for each party of `channels` that this
+    /// wallet owns and has no record of. Returns the records it started.
+    pub fn discover_channels(
+        &self,
+        channels: &[(ChannelId, Channel)],
+    ) -> Result<Vec<(ChannelId, Address)>, Error> {
+        let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
+        let mut found = Vec::new();
+        for (id, channel) in channels {
+            for party in channel.parties {
+                let key = (*id, party);
+                let recorded = self
+                    .channel_records
+                    .try_get(&rwtxn, &key)
+                    .map_err(DbError::from)?
+                    .is_some();
+                if recorded || !self.owns(&rwtxn, &party)? {
+                    continue;
+                }
+                let record = ChannelRecord {
+                    restored: true,
+                    ..ChannelRecord::default()
+                };
+                self.channel_records
+                    .put(&mut rwtxn, &key, &record)
+                    .map_err(DbError::from)?;
+                found.push(key);
+            }
+        }
+        rwtxn.commit().map_err(RwTxnError::from)?;
+        Ok(found)
+    }
+
+    /// Keep a record from a backup for `party`, marked restored. Refuses
+    /// contents that the channel's rules or the other party's signatures
+    /// do not bear out, and refuses to replace a record that was not
+    /// restored.
+    pub fn import_channel_record(
+        &self,
+        channel: &Channel,
+        id: ChannelId,
+        party: Address,
+        mut record: ChannelRecord,
+    ) -> Result<(), Error> {
+        let other = channel.party(party).ok_or(Refusal::NotAParty)?.other();
+        let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
+        if !self.owns(&rwtxn, &party)? {
+            return Err(Refusal::NotAParty.into());
+        }
+        let key = (id, party);
+        let live = self
+            .channel_records
+            .try_get(&rwtxn, &key)
+            .map_err(DbError::from)?
+            .is_some_and(|existing| !existing.restored);
+        if live {
+            return Err(Refusal::RecordExists.into());
+        }
+        for held in &record.held {
+            if channel.check(id, held)? != other {
+                return Err(Refusal::BadRecord.into());
+            }
+        }
+        for signed in &record.signed {
+            channel.check_state(id, signed)?;
+        }
+        if let Some(evidence) = &record.evidence {
+            let [first, second] = evidence.as_ref();
+            let guilty = channel.punish_with(
+                id,
+                Some(first),
+                second,
+                Signatures::Verify,
+            )?;
+            if guilty != other {
+                return Err(Refusal::BadRecord.into());
+            }
+        }
+        record.restored = true;
+        record.gone_height = None;
+        self.channel_records
+            .put(&mut rwtxn, &key, &record)
+            .map_err(DbError::from)?;
+        rwtxn.commit().map_err(RwTxnError::from)?;
+        Ok(())
+    }
+
     /// A transaction that opens a channel over a market with `outcomes`
     /// tradeable outcomes. The coins of this wallet's party pay the funding
     /// output and the miner fee, and the channel is named by the first coin
@@ -623,6 +719,9 @@ impl Wallet {
         let signing_key = self.get_signing_key_for_addr(&rwtxn, &signer)?;
         let mut record =
             self.tracked_record(&rwtxn, state.channel_id, signer)?;
+        if record.restored {
+            return Err(Refusal::Restored.into());
+        }
         if channel.pending.is_some() {
             return Err(Refusal::ClosePending.into());
         }
@@ -723,8 +822,9 @@ impl Wallet {
         let shows_guilt = channel
             .punish_with(id, None, signed, Signatures::Trusted)
             .is_ok();
-        let too_far =
-            signed.state.number > highest.saturating_add(1) && !shows_guilt;
+        let too_far = !record.restored
+            && signed.state.number > highest.saturating_add(1)
+            && !shows_guilt;
         if too_far && record.evidence.is_none() {
             return Err(Refusal::TooFarAhead.into());
         }
@@ -782,6 +882,9 @@ impl Wallet {
         let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
         if let Some((number, balances)) = posted {
             let mut record = self.tracked_record(&rwtxn, id, closer)?;
+            if record.restored {
+                return Err(Refusal::Restored.into());
+            }
             if record.highest_signed() > number.saturating_add(1) {
                 return Err(Refusal::StalePost.into());
             }
@@ -803,9 +906,10 @@ impl Wallet {
                 .as_ref()
                 .is_some_and(|pending| pending.poster != party);
         if accepts && !accept {
-            let safe = self
-                .tracked_record(&rwtxn, id, closer)
-                .is_ok_and(|record| record.highest_signed() <= 2);
+            let safe =
+                self.tracked_record(&rwtxn, id, closer).is_ok_and(|record| {
+                    !record.restored && record.highest_signed() <= 2
+                });
             if !safe {
                 return Err(Refusal::AcceptUnconfirmed.into());
             }

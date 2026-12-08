@@ -213,6 +213,10 @@ pub struct ChannelRecord {
     /// Two states that show the other party guilty, in the order a
     /// `ChannelPunish` takes them
     pub evidence: Option<Box<[SignedChannelState; 2]>>,
+    /// Whether the record was rebuilt from the chain or from a backup. Such
+    /// a record may miss what this party signed, so the party neither signs
+    /// nor posts.
+    pub restored: bool,
 }
 
 impl ChannelRecord {

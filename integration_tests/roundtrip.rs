@@ -2205,6 +2205,10 @@ async fn roundtrip_task_inner(
                         == Some(expected)
             }));
             assert!(customer.channel_forget(traded_id).await.is_err());
+            // A backup holds every record, and replaces none that is live
+            let backup = customer.channel_export().await?;
+            anyhow::ensure!(backup.len() == own.channels.len());
+            assert!(customer.channel_import(backup).await.is_err());
             let traded_record = channel_record(
                 &truthcoin_nodes.issuer,
                 traded_id,

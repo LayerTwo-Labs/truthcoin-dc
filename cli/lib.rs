@@ -808,6 +808,14 @@ pub enum Command {
     /// List the wallet's channels and the openings it has yet to send
     #[command(name = "channel-list-mine")]
     ChannelListMine,
+    /// Print the wallet's channel records, to keep as a backup
+    #[command(name = "channel-export")]
+    ChannelExport,
+    /// Take channel records from a file that `channel-export` printed. They
+    /// are marked restored: the wallet can leave those channels and punish
+    /// the other party, and neither signs nor posts in them.
+    #[command(name = "channel-import")]
+    ChannelImport { path: PathBuf },
     /// Build the next update of a channel for a trade, and its lock-in.
     /// Both are unsigned. A trade with its lock-in costs two step fees.
     #[command(name = "channel-propose")]
@@ -1813,6 +1821,15 @@ where
         Command::ChannelListMine => {
             json_response(&rpc_client.channel_list_mine().await?)?
         }
+        Command::ChannelExport => {
+            json_response(&rpc_client.channel_export().await?)?
+        }
+        Command::ChannelImport { path } => {
+            let records =
+                serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            let imported = rpc_client.channel_import(records).await?;
+            format!("Imported {imported} channel records")
+        }
         Command::ChannelPropose {
             channel_id,
             party,
@@ -1988,7 +2005,7 @@ mod tests {
             serde_json::to_string(&truthcoin_dc_types::Transaction::default())
                 .unwrap();
         let opening = format!("[{balance},{balance}]");
-        let commands: [&[&str]; 14] = [
+        let commands: [&[&str]; 16] = [
             &["channel-get", &id],
             &["channel-list", "--party", &party],
             &[
@@ -2015,6 +2032,8 @@ mod tests {
             &["channel-send-open", &id, authorization],
             &["channel-forget", &id],
             &["channel-list-mine"],
+            &["channel-export"],
+            &["channel-import", "channels.json"],
             &[
                 "channel-propose",
                 &id,

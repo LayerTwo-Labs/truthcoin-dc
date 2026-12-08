@@ -13,7 +13,8 @@ use crate::{
         Address, Authorization, GetAddress as _, GetValue as _, OutPoint,
         Output, OutputContent, TxData, Txid,
         channel::{
-            ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+            ChannelBalance, ChannelId, ChannelRecord, ChannelState,
+            ChannelStateType,
             ChannelStateType::{Close, Update},
             SignedChannelState,
         },
@@ -813,5 +814,138 @@ fn open_with_second_wallet() -> anyhow::Result<()> {
         )),
         Some(Refusal::NoPendingOpen)
     );
+    Ok(())
+}
+
+/// A channel with the cheater that the wallet finds on chain, having no
+/// record of it
+fn restored(alice: &Party) -> anyhow::Result<Channel> {
+    let channel = channel([alice.address, cheater_address()]);
+    alice.wallet.discover_channels(&[(ID, channel.clone())])?;
+    Ok(channel)
+}
+
+/// A wallet finds the channels it has no record of, once, and leaves a
+/// record it has alone
+#[test]
+fn restore_finds_channels() -> anyhow::Result<()> {
+    let alice = party(1)?;
+    let bob = party(2)?;
+    start_record(&alice)?;
+    let listed = [(ID, channel([alice.address, bob.address]))];
+
+    assert!(alice.wallet.discover_channels(&listed)?.is_empty());
+    assert_eq!(
+        bob.wallet.discover_channels(&listed)?,
+        vec![(ID, bob.address)]
+    );
+    assert!(bob.wallet.discover_channels(&listed)?.is_empty());
+    let restored = |party: &Party| {
+        party
+            .wallet
+            .channel_record(ID, party.address)
+            .map(|record| record.map(|record| record.restored))
+    };
+    assert_eq!(restored(&alice)?, Some(false));
+    assert_eq!(restored(&bob)?, Some(true));
+    Ok(())
+}
+
+/// A restored record signs nothing and posts nothing, and still closes
+/// with a close the other party signed
+#[test]
+fn restored_never_signs() -> anyhow::Result<()> {
+    let alice = party(1)?;
+    let channel = restored(&alice)?;
+    assert!(sign(&alice, &channel, state(2, Update, 2_750)).is_err());
+    assert!(close(&alice, &channel, None).is_err());
+    assert!(
+        close(&alice, &channel, Some(forge(state(2, Update, 2_750)))).is_err()
+    );
+    close(&alice, &channel, Some(forge(state(2, Close, 2_750))))?;
+    Ok(())
+}
+
+/// A restored record accepts the other party's post only on request
+#[test]
+fn restored_accept_needs_flag() -> anyhow::Result<()> {
+    let alice = party(1)?;
+    let channel = restored(&alice)?;
+    let their_post = posted_by(&channel, channels::Party::One);
+    assert!(close(&alice, &their_post, None).is_err());
+    close_with(&alice, &their_post, None, true)?;
+    Ok(())
+}
+
+/// A restored record punishes a post two behind a state it holds, and
+/// replaces no post
+#[test]
+fn restored_still_punishes() -> anyhow::Result<()> {
+    let alice = party(1)?;
+    let channel = restored(&alice)?;
+    let third = hold(&alice, &channel, state(3, Update, 2_750))?;
+    let cheater = channels::Party::One;
+    assert_eq!(
+        answer(&alice, &posted(&channel, cheater, 1), 9)?,
+        Some(Answer::Punish {
+            first: None,
+            second: Box::new(third)
+        })
+    );
+    assert_eq!(answer(&alice, &posted(&channel, cheater, 2), 9)?, None);
+    Ok(())
+}
+
+/// The records a wallet exports import into a wallet restored from its
+/// seed, marked restored
+#[test]
+fn import_round_trips() -> anyhow::Result<()> {
+    let alice = party(1)?;
+    let channel = against_cheater(&alice)?;
+    hold(&alice, &channel, state(2, Update, 2_750))?;
+    sign(&alice, &channel, state(2, Update, 2_750))?;
+    hold(&alice, &channel, state(3, Update, 2_750))?;
+    let exported = alice.wallet.channel_records()?;
+
+    let recovered = party(1)?;
+    for (id, address, record) in exported.clone() {
+        recovered
+            .wallet
+            .import_channel_record(&channel, id, address, record)?;
+    }
+    let imported = recovered.wallet.channel_records()?;
+    assert_eq!(imported.len(), 1);
+    for ((_, _, imported), (_, _, mut exported)) in
+        imported.into_iter().zip(exported)
+    {
+        exported.restored = true;
+        assert_eq!(imported, exported);
+    }
+    assert!(sign(&recovered, &channel, state(3, Update, 2_750)).is_err());
+    Ok(())
+}
+
+/// An import is refused for a party of another wallet, for a held state
+/// the other party did not sign, and over a record that was not restored
+#[test]
+fn import_rejections() -> anyhow::Result<()> {
+    let alice = party(1)?;
+    let bob = party(2)?;
+    let channel = against_cheater(&alice)?;
+    hold(&alice, &channel, state(2, Update, 2_750))?;
+    let record = alice.wallet.channel_record(ID, alice.address)?.unwrap();
+    let import = |wallet: &Wallet, record: ChannelRecord| {
+        wallet.import_channel_record(&channel, ID, alice.address, record)
+    };
+
+    assert!(import(&bob.wallet, record.clone()).is_err());
+    assert!(import(&alice.wallet, record.clone()).is_err());
+    let recovered = party(1)?;
+    let forged = ChannelRecord {
+        held: vec![test_util::sign(CHEATER + 1, state(2, Update, 2_750))],
+        ..record.clone()
+    };
+    assert!(import(&recovered.wallet, forged).is_err());
+    import(&recovered.wallet, record)?;
     Ok(())
 }

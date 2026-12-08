@@ -768,8 +768,9 @@ pub mod wallet {
 
     use crate::{
         channels::{
-            ChannelCloseRequest, ChannelOpenRequest, ChannelOpenResponse,
-            ChannelProposal, ChannelPunishRequest, OwnChannel, OwnChannels,
+            ChannelBackup, ChannelCloseRequest, ChannelOpenRequest,
+            ChannelOpenResponse, ChannelProposal, ChannelPunishRequest,
+            OwnChannel, OwnChannels,
         },
         markets::{
             BallotItem, ClaimedDecisionInfo, CreateTradeRequest,
@@ -1131,6 +1132,21 @@ pub mod wallet {
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "channel_list_mine")]
         async fn channel_list_mine(&self) -> RpcResult<OwnChannels>;
+
+        /// Every channel record of this wallet, to keep as a backup
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_export")]
+        async fn channel_export(&self) -> RpcResult<Vec<ChannelBackup>>;
+
+        /// Take channel records from a backup. Each is marked restored: its
+        /// party can leave the channel and punish the other party, and
+        /// neither signs nor posts. Returns the number of records taken.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_import")]
+        async fn channel_import(
+            &self,
+            records: Vec<ChannelBackup>,
+        ) -> RpcResult<u32>;
 
         /// Build the next update of a channel that carries out `trade` for
         /// the wallet party `party`, and the lock-in that follows it. Both

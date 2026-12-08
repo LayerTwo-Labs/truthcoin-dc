@@ -76,9 +76,9 @@ truthcoin_dc_app_cli channel-send-open <channel id> '<authorization json>'
 
 `channel-forget <channel id>` drops an opening that was built and never sent.
 
-A wallet has a record of a channel only if it built the opening or signed it. A party with no
-record cannot sign or post in the channel. It can still leave: by putting a close the other
-party signed on chain, or by accepting the other party's post with `--accept`.
+A wallet keeps a full record of a channel only if it built the opening or signed it. For any
+other channel that names one of its addresses, the wallet starts a restored record when it
+sees the channel on chain (see "Restoring a wallet" below).
 
 ### Trading
 
@@ -137,10 +137,44 @@ window of the wallet's channels.
 - **Keep spare confirmed coins.** A close or a punish may only spend confirmed outputs, so the
   wallet needs one confirmed coin for each one it sends in a block. A hub with many channels
   should hold several.
-- **A wallet restored from its seed has no channel records.** It cannot sign or post in its
-  channels. To leave one, ask the other party for a signed close and put it on chain, or
-  accept its post with `--accept`.
+- **Back up channel records.** The seed does not hold them. Run `channel-export` after
+  trading and keep the output somewhere safe.
 - **A record is kept for 4,320 blocks after its channel leaves the chain,** then deleted.
+
+## Restoring a wallet
+
+The states of a channel are exchanged off chain, so a wallet restored from its seed cannot
+rebuild them. When the app runs, the wallet finds every channel on chain that names one of
+its addresses and starts a restored record for it. `channel-list-mine` shows these with
+`"restored": true`.
+
+With a restored record a party can:
+
+- see the channel and its opening balances;
+- keep states the other party signed (`channel-store`), and punish the other party for a
+  stale or conflicting post, by itself while the app runs;
+- close with a `Close` the other party signed, or accept the other party's post with
+  `--accept`;
+- pay out a post it made before the restore.
+
+It cannot sign a state or post one of its own. The wallet no longer knows what it signed,
+and signing or posting the wrong state is what forfeits a channel.
+
+`channel-export` prints the wallet's records as JSON, and `channel-import <file>` reads them
+back on the restored wallet:
+
+```
+truthcoin_dc_app_cli channel-export > channels.json
+truthcoin_dc_app_cli channel-import channels.json
+```
+
+Imported records are also restored records, because the wallet cannot tell whether a backup
+is current. What a backup adds is the other party's signed states: with them the wallet can
+punish an old post and shows the last balances both sides agreed. An import never replaces
+a record that is not restored.
+
+Without a current backup, reaching the latest balance depends on the other party: ask it for
+a signed close.
 
 ## If the market settles while a channel is open
 

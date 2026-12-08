@@ -30,6 +30,14 @@ pub struct OwnChannel {
     pub window_end: Option<u32>,
 }
 
+/// One record of a backup of this wallet's channels
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct ChannelBackup {
+    pub channel_id: ChannelId,
+    pub party: Address,
+    pub record: ChannelRecord,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct OwnChannels {
     pub channels: Vec<OwnChannel>,

@@ -50,9 +50,9 @@ use truthcoin_dc::{
 use truthcoin_dc_app_rpc_api::{
     self as rpc_api,
     channels::{
-        ChannelCloseRequest, ChannelOpenRequest, ChannelOpenResponse,
-        ChannelProposal, ChannelPunishRequest, ListedChannel, OwnChannel,
-        OwnChannels,
+        ChannelBackup, ChannelCloseRequest, ChannelOpenRequest,
+        ChannelOpenResponse, ChannelProposal, ChannelPunishRequest,
+        ListedChannel, OwnChannel, OwnChannels,
     },
     markets::{
         ConsensusResults, CreateTradeRequest, CreateTradeResponse,
@@ -3432,6 +3432,39 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
             channels,
             pending_opens: wallet.pending_opens().map_err(custom_err)?,
         })
+    }
+
+    async fn channel_export(&self) -> RpcResult<Vec<ChannelBackup>> {
+        let records = self.app.wallet.channel_records().map_err(custom_err)?;
+        Ok(records
+            .into_iter()
+            .map(|(channel_id, party, record)| ChannelBackup {
+                channel_id,
+                party,
+                record,
+            })
+            .collect())
+    }
+
+    async fn channel_import(
+        &self,
+        records: Vec<ChannelBackup>,
+    ) -> RpcResult<u32> {
+        let mut imported = 0;
+        for ChannelBackup {
+            channel_id,
+            party,
+            record,
+        } in records
+        {
+            let channel = self.channel(&channel_id)?;
+            self.app
+                .wallet
+                .import_channel_record(&channel, channel_id, party, record)
+                .map_err(custom_err)?;
+            imported += 1;
+        }
+        Ok(imported)
     }
 
     async fn channel_propose(
