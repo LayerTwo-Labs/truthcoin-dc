@@ -1469,10 +1469,14 @@ mod conservation_tests {
         crate::state::State,
         crate::state::decisions::DecisionId,
     )> {
+        use std::num::NonZeroU32;
+
         use crate::{
             state::{
                 State,
-                decisions::{Decision, DecisionId, DecisionType},
+                decisions::{
+                    Decision, DecisionConfig, DecisionId, DecisionType,
+                },
             },
             types::Txid,
         };
@@ -1480,7 +1484,11 @@ mod conservation_tests {
         let mut opts = heed::EnvOpenOptions::new();
         opts.map_size(64 * 1024 * 1024).max_dbs(State::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }?;
-        let state = State::new(&env, Some(10), true)?;
+        let state = State::new(
+            &env,
+            DecisionConfig::Blocks(NonZeroU32::new(10).unwrap()),
+            true,
+        )?;
         let mut rwtxn = env.write_txn()?;
         for (voter, reputation) in reputations {
             state.reputation().set_reputation(

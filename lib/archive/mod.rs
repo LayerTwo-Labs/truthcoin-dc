@@ -121,8 +121,8 @@ impl Archive {
             Some(db_version)
                 if db_version
                     < Version {
-                        major: 0,
-                        minor: 20,
+                        major: 1,
+                        minor: 0,
                         patch: 0,
                     } =>
             {
@@ -834,6 +834,10 @@ impl Archive {
     ) -> Result<(), Error> {
         let mut stack = vec![block_hash];
         while let Some(block_hash) = stack.pop() {
+            // SAFETY: this loop also disconnects descendants
+            let () = unsafe {
+                self.side_tips.disconnect_sidechain_tip(rwtxn, &block_hash)
+            }?;
             self.accumulators.delete(rwtxn, &block_hash)?;
             self.block_hash_to_height.delete(rwtxn, &block_hash)?;
             if let Some(body) = self.bodies.try_get(rwtxn, &block_hash)? {
@@ -1853,6 +1857,59 @@ pub(crate) mod test {
                 .get_tx_inclusions(&rwtxn, late.transactions[0].txid())?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    /// An invalidated block leaves the side tips, and its parent is the
+    /// best tip again
+    #[test]
+    fn invalidated_block_leaves_tips() -> anyhow::Result<()> {
+        use crate::{
+            archive::side_tips::{BmmCommitment, SidechainHeaderData},
+            types::BlockHash,
+        };
+
+        let (_temp_dir, env) = temp_env("invalidated-block-leaves-tips")?;
+        let archive = Archive::new(&env)?;
+        let side_tips = archive.side_tips();
+        let mut rwtxn = env.write_txn()?;
+        let (parent, invalidated) = (BlockHash([1; 32]), BlockHash([2; 32]));
+        side_tips.connect_mainchain_tip(
+            &mut rwtxn,
+            main_header_info(0),
+            None,
+        )?;
+        for (height, block, prev_side_hash) in
+            [(1, parent, None), (2, invalidated, Some(parent))]
+        {
+            side_tips.connect_mainchain_tip(
+                &mut rwtxn,
+                main_header_info(height),
+                Some(BmmCommitment {
+                    sidechain_block_hash: block,
+                    sidechain_header_data: SidechainHeaderData {
+                        prev_side_hash,
+                        prev_main_hash: main_header_info(height - 1)
+                            .block_hash
+                            .get(),
+                    },
+                }),
+            )?;
+        }
+        let best = |rwtxn: &sneed::RwTxn| {
+            side_tips
+                .best_side_tip(rwtxn)
+                .map(|tip| tip.map(|tip| tip.block_hash))
+        };
+        assert_eq!(best(&rwtxn)?, Some(invalidated));
+
+        archive.invalidate_block(&mut rwtxn, invalidated)?;
+        assert!(
+            !side_tips
+                .sidechain_tips()
+                .contains_key(&rwtxn, &invalidated)?
+        );
+        assert_eq!(best(&rwtxn)?, Some(parent));
         Ok(())
     }
 

@@ -16,6 +16,7 @@ use crate::{
     block_index::block_index_trial,
     block_template::block_template_trial,
     block_template_address::block_template_address_trial,
+    channel_reorg::channel_reorg_trial,
     ibd::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
     },
@@ -228,6 +229,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         reorg_across_deposit_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        channel_reorg_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),

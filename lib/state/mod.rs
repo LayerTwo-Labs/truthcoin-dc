@@ -1,9 +1,6 @@
 //! Sidechain state as of the current sidechain tip
 
-use std::{
-    collections::{HashMap, HashSet},
-    num::NonZeroU32,
-};
+use std::collections::{HashMap, HashSet};
 
 use fallible_iterator::FallibleIterator as _;
 use heed::types::SerdeBincode;
@@ -24,6 +21,7 @@ use crate::{
         SpentOutput, Transaction, UtreexoNodeHash, UtreexoProof, VERSION,
         Version, WithdrawalBundle, WithdrawalBundleStatus,
         authorization::{self, BatchVerificationContext},
+        channel::ChannelId,
         proto::mainchain::TwoWayPegData,
         state::{MarketUtxoChanges, WithdrawalBundleInfo},
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
@@ -33,6 +31,7 @@ use crate::{
 };
 
 mod block;
+pub mod channels;
 pub mod decisions;
 mod error;
 pub mod markets;
@@ -157,10 +156,18 @@ pub struct State {
     market_utxos:
         DatabaseUnique<SerdeBincode<u32>, SerdeBincode<MarketUtxoChanges>>,
     closed_offers: DatabaseUnique<SerdeBincode<OfferId>, SerdeBincode<u32>>,
+    channels: DatabaseUnique<
+        SerdeBincode<ChannelId>,
+        SerdeBincode<channels::Channel>,
+    >,
+    channel_undo: DatabaseUnique<
+        SerdeBincode<u32>,
+        SerdeBincode<channels::ChannelUndoData>,
+    >,
 }
 
 impl State {
-    pub const NUM_DBS: u32 = 27
+    pub const NUM_DBS: u32 = 29
         + reputation::ReputationDbs::NUM_DBS
         + decisions::Dbs::NUM_DBS
         + MarketsDatabase::NUM_DBS
@@ -168,7 +175,7 @@ impl State {
 
     pub fn new<Tls>(
         env: &sneed::Env<Tls>,
-        decision_config_testing: Option<u32>,
+        decision_config: decisions::DecisionConfig,
         genesis_reputation_to_miner: bool,
     ) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
@@ -219,8 +226,8 @@ impl State {
             Some(db_version)
                 if db_version
                     < Version {
-                        major: 0,
-                        minor: 21,
+                        major: 1,
+                        minor: 0,
                         patch: 0,
                     } =>
             {
@@ -251,23 +258,8 @@ impl State {
         let genesis_timestamp =
             DatabaseUnique::create(env, &mut rwtxn, "genesis_timestamp")?;
         let reputation = reputation::ReputationDbs::new(env, &mut rwtxn)?;
-        let decisions = if let Some(blocks_per_period) = decision_config_testing
-        {
-            let nz = NonZeroU32::new(blocks_per_period).ok_or_else(|| {
-                Error::InvalidTransaction {
-                    reason: "decision_config_testing blocks_per_period \
-                             must be > 0"
-                        .into(),
-                }
-            })?;
-            decisions::Dbs::new_with_config(
-                env,
-                &mut rwtxn,
-                decisions::DecisionConfig::testing(nz),
-            )?
-        } else {
-            decisions::Dbs::new(env, &mut rwtxn)?
-        };
+        let decisions =
+            decisions::Dbs::new_with_config(env, &mut rwtxn, decision_config)?;
         let markets = MarketsDatabase::new(env, &mut rwtxn)?;
         let voting = VotingSystem::new(env, &mut rwtxn)?;
         let settlement_undo =
@@ -291,6 +283,9 @@ impl State {
             DatabaseUnique::create(env, &mut rwtxn, "market_utxos")?;
         let closed_offers =
             DatabaseUnique::create(env, &mut rwtxn, "closed_offers")?;
+        let channels = DatabaseUnique::create(env, &mut rwtxn, "channels")?;
+        let channel_undo =
+            DatabaseUnique::create(env, &mut rwtxn, "channel_undo")?;
         rwtxn.commit().map_err(RwTxnError::from)?;
         Ok(Self {
             genesis_reputation_to_miner,
@@ -325,6 +320,8 @@ impl State {
             skipped_tx_indices_undo,
             market_utxos,
             closed_offers,
+            channels,
+            channel_undo,
         })
     }
 
@@ -378,6 +375,42 @@ impl State {
         offer_id: &OfferId,
     ) -> Result<bool, Error> {
         Ok(self.closed_offers.try_get(rotxn, offer_id)?.is_some())
+    }
+
+    pub fn try_get_channel(
+        &self,
+        rotxn: &RoTxn,
+        channel_id: &ChannelId,
+    ) -> Result<Option<channels::Channel>, Error> {
+        Ok(self.channels.try_get(rotxn, channel_id)?)
+    }
+
+    /// The channel with this id. An error if there is none.
+    pub fn get_channel(
+        &self,
+        rotxn: &RoTxn,
+        channel_id: &ChannelId,
+    ) -> Result<channels::Channel, Error> {
+        self.try_get_channel(rotxn, channel_id)?
+            .ok_or_else(|| channels::Error::UnknownChannel(*channel_id).into())
+    }
+
+    /// The open channels, or those `party` is a party of
+    pub fn get_channels(
+        &self,
+        rotxn: &RoTxn,
+        party: Option<Address>,
+    ) -> Result<Vec<(ChannelId, channels::Channel)>, Error> {
+        let channels = self
+            .channels
+            .iter(rotxn)
+            .map_err(DbError::from)?
+            .filter(|(_, channel)| {
+                Ok(party.is_none_or(|party| channel.parties.contains(&party)))
+            })
+            .collect()
+            .map_err(DbError::from)?;
+        Ok(channels)
     }
 
     #[cfg(test)]
@@ -1053,8 +1086,8 @@ impl State {
         )
     }
 
-    #[inline(always)]
-    pub fn connect_block(
+    #[cfg(test)]
+    pub(crate) fn connect_block(
         &self,
         rwtxn: &mut RwTxn,
         header: &Header,
@@ -1506,7 +1539,7 @@ mod test {
         test_name: &str,
     ) -> anyhow::Result<(temp_dir::TempDir, sneed::Env, State)> {
         let (temp_dir, env) = temp_env(test_name)?;
-        let state = State::new(&env, None, true)?;
+        let state = State::new(&env, Default::default(), true)?;
         Ok((temp_dir, env, state))
     }
 
@@ -1735,7 +1768,7 @@ mod test {
     fn state_reopens_database() -> anyhow::Result<()> {
         let (_temp_dir, env, state) = fresh_state("state-reopen")?;
         drop(state);
-        State::new(&env, None, true)?;
+        State::new(&env, Default::default(), true)?;
         Ok(())
     }
 }

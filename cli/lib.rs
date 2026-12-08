@@ -12,8 +12,13 @@ use truthcoin_dc_app_rpc_api::{
 };
 use truthcoin_dc_types::wallet::TransferDests;
 use truthcoin_dc_types::{
-    Address, EncryptionPubKey, M6id, OfferId, Txid, VerifyingKey, Votecoin,
+    Address, Authorization, EncryptionPubKey, M6id, OfferId, Txid,
+    VerifyingKey, Votecoin,
     authorization::{Dst, Signature},
+    channel::{
+        ChannelBalance, ChannelId, ChannelState, ChannelTrade,
+        SignedChannelState,
+    },
     net::PeerAddress,
 };
 
@@ -487,6 +492,10 @@ pub enum Command {
         beta: Option<f64>,
         #[arg(long, default_value = "0.005")]
         trading_fee: f64,
+        /// Sats paid to the market for each share send and each step of a
+        /// channel. Defaults to the protocol's step fee.
+        #[arg(long)]
+        step_fee_sats: Option<u64>,
         #[arg(long)]
         initial_liquidity: Option<u64>,
         #[arg(long)]
@@ -570,6 +579,25 @@ pub enum Command {
         market_id: String,
         #[arg(long)]
         amount_sats: u64,
+    },
+    /// Send shares of one outcome to another address, paying the market its
+    /// step fee
+    #[command(name = "market-send-shares", alias = "send-shares")]
+    MarketSendShares {
+        #[arg(long)]
+        market_id: String,
+        #[arg(long)]
+        outcome_index: u32,
+        #[arg(long)]
+        shares: u64,
+        /// Address holding the shares to send
+        #[arg(long)]
+        sender: Address,
+        #[arg(long)]
+        dest: Address,
+        /// Miner fee rate in sat/byte, default 1
+        #[arg(long)]
+        fee_rate: Option<u64>,
     },
     /// Get share positions for an address
     #[command(name = "market-positions", alias = "positions")]
@@ -714,6 +742,156 @@ pub enum Command {
     #[command(name = "cancel-offer")]
     CancelOffer {
         offer_id: OfferId,
+        /// Miner fee rate in sat/byte, default 1
+        #[arg(long)]
+        fee_rate: Option<u64>,
+    },
+    /// Get a channel by its id
+    #[command(name = "channel-get")]
+    ChannelGet { channel_id: ChannelId },
+    /// List the open channels, or those of one party
+    #[command(name = "channel-list")]
+    ChannelList {
+        #[arg(long)]
+        party: Option<Address>,
+    },
+    /// Open a channel funded by this wallet. Prints the transaction unsigned
+    /// when another wallet must sign it with `channel-sign-actor`.
+    #[command(name = "channel-open")]
+    ChannelOpen {
+        #[arg(long)]
+        market_id: String,
+        #[arg(long)]
+        party_0: Address,
+        #[arg(long)]
+        party_1: Address,
+        /// JSON: the opening balance of each party, as
+        /// `[{"sats":0,"shares":[..]},{"sats":0,"shares":[..]}]`
+        #[arg(
+            long,
+            value_parser = JsonParser::<[ChannelBalance; 2]>::parse
+        )]
+        opening: [ChannelBalance; 2],
+        /// Waiting period after a post, in blocks
+        #[arg(long)]
+        window: u32,
+        /// Miner fee rate in sat/byte, default 1
+        #[arg(long)]
+        fee_rate: Option<u64>,
+    },
+    /// Sign another wallet's channel opening as the party that puts shares in
+    #[command(name = "channel-sign-actor")]
+    ChannelSignActor {
+        #[arg(
+            value_parser =
+                JsonParser::<Box<truthcoin_dc_types::Transaction>>::parse
+        )]
+        transaction: Box<truthcoin_dc_types::Transaction>,
+        #[arg(long)]
+        party: Address,
+        /// JSON: the balance this party agrees to put in, as
+        /// `{"sats":0,"shares":[..]}`
+        #[arg(long, value_parser = JsonParser::<ChannelBalance>::parse)]
+        balance: ChannelBalance,
+    },
+    /// Sign and send the opening this wallet built for a channel, with the
+    /// other wallet's actor proof
+    #[command(name = "channel-send-open")]
+    ChannelSendOpen {
+        channel_id: ChannelId,
+        #[arg(value_parser = JsonParser::<Authorization>::parse)]
+        actor_proof: Authorization,
+    },
+    /// Drop an opening this wallet built for a channel that never opened
+    #[command(name = "channel-forget")]
+    ChannelForget { channel_id: ChannelId },
+    /// List the wallet's channels and the openings it has yet to send
+    #[command(name = "channel-list-mine")]
+    ChannelListMine,
+    /// Print the wallet's channel records, to keep as a backup
+    #[command(name = "channel-export")]
+    ChannelExport,
+    /// Take channel records from a file that `channel-export` printed. They
+    /// are marked restored: the wallet can leave those channels and punish
+    /// the other party, and neither signs nor posts in them.
+    #[command(name = "channel-import")]
+    ChannelImport { path: PathBuf },
+    /// Build the next update of a channel for a trade, and its lock-in.
+    /// Both are unsigned. A trade with its lock-in costs two step fees.
+    #[command(name = "channel-propose")]
+    ChannelPropose {
+        channel_id: ChannelId,
+        #[arg(long)]
+        party: Address,
+        #[arg(long)]
+        outcome_index: u32,
+        /// Shares the party receives, or gives when negative
+        #[arg(allow_hyphen_values = true, long)]
+        shares: i64,
+        /// Sats the party pays, or receives when negative
+        #[arg(allow_hyphen_values = true, long)]
+        sats: i64,
+        /// The party that bears the step fees
+        #[arg(long)]
+        fee_payer: Address,
+    },
+    /// Show what a wallet party signed, holds and posted for a channel
+    #[command(name = "channel-record")]
+    ChannelRecord {
+        channel_id: ChannelId,
+        #[arg(long)]
+        party: Address,
+    },
+    /// Sign a channel state as a wallet party
+    #[command(name = "channel-sign")]
+    ChannelSign {
+        #[arg(value_parser = JsonParser::<ChannelState>::parse)]
+        state: ChannelState,
+        #[arg(long)]
+        signer: Address,
+    },
+    /// Check a state the other party signed and keep it
+    #[command(name = "channel-store")]
+    ChannelStore {
+        #[arg(value_parser = JsonParser::<Box<SignedChannelState>>::parse)]
+        state: Box<SignedChannelState>,
+    },
+    /// Post a state of a channel, or pay the channel out
+    #[command(name = "channel-close")]
+    ChannelClose {
+        channel_id: ChannelId,
+        /// The wallet party that closes
+        #[arg(long)]
+        closer: Address,
+        /// JSON: a state signed by the other party
+        #[arg(
+            long,
+            value_parser = JsonParser::<Box<SignedChannelState>>::parse
+        )]
+        state: Option<Box<SignedChannelState>>,
+        /// With no state, pay out the other party's pending post at once
+        #[arg(long)]
+        accept: bool,
+        /// Miner fee rate in sat/byte, default 1
+        #[arg(long)]
+        fee_rate: Option<u64>,
+    },
+    /// Show that a party of a channel broke its rules
+    #[command(name = "channel-punish")]
+    ChannelPunish {
+        channel_id: ChannelId,
+        /// JSON: a second state signed by the same party
+        #[arg(
+            long,
+            value_parser = JsonParser::<Box<SignedChannelState>>::parse
+        )]
+        first: Option<Box<SignedChannelState>>,
+        /// JSON: the state that shows the guilt
+        #[arg(
+            long,
+            value_parser = JsonParser::<Box<SignedChannelState>>::parse
+        )]
+        second: Box<SignedChannelState>,
         /// Miner fee rate in sat/byte, default 1
         #[arg(long)]
         fee_rate: Option<u64>,
@@ -1164,6 +1342,7 @@ where
             dimensions_json,
             beta,
             trading_fee,
+            step_fee_sats,
             initial_liquidity,
             tx_pow_hash_selector,
             tx_pow_ordering,
@@ -1184,6 +1363,7 @@ where
                 dimensions,
                 beta,
                 trading_fee: Some(trading_fee),
+                step_fee_sats,
                 initial_liquidity,
                 tx_pow_hash_selector,
                 tx_pow_ordering,
@@ -1383,6 +1563,26 @@ where
             let txid = rpc_client.market_amplify_beta(request).await?;
             format!("AmplifyBeta submitted for market {market_id}: {txid}")
         }
+        Command::MarketSendShares {
+            market_id,
+            outcome_index,
+            shares,
+            sender,
+            dest,
+            fee_rate,
+        } => {
+            use truthcoin_dc_app_rpc_api::markets::MarketSendSharesRequest;
+            let request = MarketSendSharesRequest {
+                market_id: market_id.clone(),
+                outcome_index,
+                shares,
+                sender,
+                dest,
+                fee_rate,
+            };
+            let txid = rpc_client.market_send_shares(request).await?;
+            format!("Shares sent in market {market_id}: {txid}")
+        }
         Command::MarketPositions { address, market_id } => {
             let addr = match address {
                 Some(a) => a,
@@ -1568,6 +1768,136 @@ where
             let txid = rpc_client.cancel_offer(offer_id, fee_rate).await?;
             format!("Offer cancelled: {txid}")
         }
+        Command::ChannelGet { channel_id } => {
+            let channel = rpc_client.channel_get(channel_id).await?;
+            json_response(&channel)?
+        }
+        Command::ChannelList { party } => {
+            let channels = rpc_client.channel_list(party).await?;
+            json_response(&channels)?
+        }
+        Command::ChannelOpen {
+            market_id,
+            party_0,
+            party_1,
+            opening,
+            window,
+            fee_rate,
+        } => {
+            use truthcoin_dc_app_rpc_api::channels::ChannelOpenRequest;
+            let request = ChannelOpenRequest {
+                market_id,
+                parties: [party_0, party_1],
+                opening,
+                window,
+                fee_rate,
+            };
+            let response = rpc_client.channel_open(request).await?;
+            json_response(&response)?
+        }
+        Command::ChannelSignActor {
+            transaction,
+            party,
+            balance,
+        } => {
+            let actor_proof = rpc_client
+                .channel_sign_actor(*transaction, party, balance)
+                .await?;
+            json_response(&actor_proof)?
+        }
+        Command::ChannelSendOpen {
+            channel_id,
+            actor_proof,
+        } => {
+            let txid = rpc_client
+                .channel_send_open(channel_id, actor_proof)
+                .await?;
+            format!("Channel opening sent: {txid}")
+        }
+        Command::ChannelForget { channel_id } => {
+            let () = rpc_client.channel_forget(channel_id).await?;
+            "Channel forgotten".to_string()
+        }
+        Command::ChannelListMine => {
+            json_response(&rpc_client.channel_list_mine().await?)?
+        }
+        Command::ChannelExport => {
+            json_response(&rpc_client.channel_export().await?)?
+        }
+        Command::ChannelImport { path } => {
+            let records =
+                serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            let imported = rpc_client.channel_import(records).await?;
+            format!("Imported {imported} channel records")
+        }
+        Command::ChannelPropose {
+            channel_id,
+            party,
+            outcome_index,
+            shares,
+            sats,
+            fee_payer,
+        } => {
+            let trade = ChannelTrade {
+                outcome_index,
+                shares,
+                sats,
+                fee_payer,
+            };
+            let states =
+                rpc_client.channel_propose(channel_id, party, trade).await?;
+            json_response(&states)?
+        }
+        Command::ChannelRecord { channel_id, party } => {
+            let record = rpc_client.channel_record(channel_id, party).await?;
+            json_response(&record)?
+        }
+        Command::ChannelSign { state, signer } => {
+            let signed = rpc_client.channel_sign(state, signer).await?;
+            json_response(&signed)?
+        }
+        Command::ChannelStore { state } => {
+            if rpc_client.channel_store(*state).await? {
+                "Channel state stored; the wallet holds proof of guilt"
+                    .to_string()
+            } else {
+                "Channel state stored".to_string()
+            }
+        }
+        Command::ChannelClose {
+            channel_id,
+            closer,
+            state,
+            accept,
+            fee_rate,
+        } => {
+            use truthcoin_dc_app_rpc_api::channels::ChannelCloseRequest;
+            let request = ChannelCloseRequest {
+                channel_id,
+                closer,
+                state: state.map(|state| *state),
+                accept,
+                fee_rate,
+            };
+            let txid = rpc_client.channel_close(request).await?;
+            format!("Channel close sent: {txid}")
+        }
+        Command::ChannelPunish {
+            channel_id,
+            first,
+            second,
+            fee_rate,
+        } => {
+            use truthcoin_dc_app_rpc_api::channels::ChannelPunishRequest;
+            let request = ChannelPunishRequest {
+                channel_id,
+                first: first.map(|first| *first),
+                second: *second,
+                fee_rate,
+            };
+            let txid = rpc_client.channel_punish(request).await?;
+            format!("Channel punish sent: {txid}")
+        }
     })
 }
 
@@ -1652,6 +1982,96 @@ mod tests {
     use clap::Parser as _;
 
     use super::*;
+
+    /// Every channel command parses its arguments
+    #[test]
+    fn channel_commands_parse() {
+        let party = Address([1u8; 20]).to_string();
+        let id = ChannelId([2u8; 20]).to_string();
+        let balance = r#"{"sats":5,"shares":[0,7]}"#;
+        let state = format!(
+            r#"{{"channel_id":"{id}","number":2,"type":"Update","balances":[{balance},{balance}]}}"#
+        );
+        let authorization = concat!(
+            r#"{"verifying_key":"#,
+            r#""ba-svk14tuzgp8977l6wdfvuzf7f247sfp48pwkf258qzg22mg65dsknqqq2wdq3n","#,
+            r#""signature":"0x90a0075df67e21f6b0fd794b164e7e84aa9ec9d96572d18b1dd4e89"#,
+            r#"f3b907e6f825cbce6a6d9e7fcfda80bc7c5050e88c8934e060bd376c99f6044460bf6"#,
+            r#"e607"}"#
+        );
+        let signed =
+            format!(r#"{{"state":{state},"authorization":{authorization}}}"#);
+        let transaction =
+            serde_json::to_string(&truthcoin_dc_types::Transaction::default())
+                .unwrap();
+        let opening = format!("[{balance},{balance}]");
+        let commands: [&[&str]; 16] = [
+            &["channel-get", &id],
+            &["channel-list", "--party", &party],
+            &[
+                "channel-open",
+                "--market-id",
+                "0123456789ab",
+                "--party-0",
+                &party,
+                "--party-1",
+                &party,
+                "--opening",
+                &opening,
+                "--window",
+                "6",
+            ],
+            &[
+                "channel-sign-actor",
+                &transaction,
+                "--party",
+                &party,
+                "--balance",
+                balance,
+            ],
+            &["channel-send-open", &id, authorization],
+            &["channel-forget", &id],
+            &["channel-list-mine"],
+            &["channel-export"],
+            &["channel-import", "channels.json"],
+            &[
+                "channel-propose",
+                &id,
+                "--party",
+                &party,
+                "--outcome-index",
+                "0",
+                "--shares",
+                "-5",
+                "--sats",
+                "-7",
+                "--fee-payer",
+                &party,
+            ],
+            &["channel-record", &id, "--party", &party],
+            &["channel-close", &id, "--closer", &party, "--accept"],
+            &["channel-sign", &state, "--signer", &party],
+            &["channel-store", &signed],
+            &["channel-close", &id, "--closer", &party, "--state", &signed],
+            &[
+                "channel-punish",
+                &id,
+                "--first",
+                &signed,
+                "--second",
+                &signed,
+            ],
+        ];
+        for command in commands {
+            let args =
+                std::iter::once("truthcoin-cli").chain(command.iter().copied());
+            assert!(
+                Cli::try_parse_from(args).is_ok(),
+                "{} does not parse",
+                command[0]
+            );
+        }
+    }
 
     #[test]
     fn parse_create_transfer_many() {

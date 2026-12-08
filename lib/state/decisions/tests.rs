@@ -619,7 +619,7 @@ fn test_high_period_claim() {
     let dbs = Dbs::new_with_config(
         &env,
         &mut rwtxn,
-        DecisionConfig::testing(NonZeroU32::new(1).unwrap()),
+        DecisionConfig::Blocks(NonZeroU32::new(1).unwrap()),
     )
     .unwrap();
 
@@ -666,7 +666,7 @@ fn claims_close_at_voting() {
     let dbs = Dbs::new_with_config(
         &env,
         &mut rwtxn,
-        DecisionConfig::testing(NonZeroU32::new(10).unwrap()),
+        DecisionConfig::Blocks(NonZeroU32::new(10).unwrap()),
     )
     .unwrap();
     let height = 25;
@@ -703,7 +703,7 @@ fn decision_state_machine() {
     let dbs = Dbs::new_with_config(
         &env,
         &mut rwtxn,
-        DecisionConfig::testing(NonZeroU32::new(10).unwrap()),
+        DecisionConfig::Blocks(NonZeroU32::new(10).unwrap()),
     )
     .unwrap();
     dbs.mint_genesis(&mut rwtxn, 0, 0, 0).unwrap();
@@ -912,4 +912,60 @@ fn inconclusive_vote_values() {
     assert_eq!(make_binary_decision().inconclusive_vote(), 0.5);
     assert_eq!(make_scaled_decision(0.0, 5.0, 1.0).inconclusive_vote(), 0.5);
     assert_eq!(category.inconclusive_vote(), 3.0);
+}
+
+/// Each network has one schedule: a day on signet, quarters elsewhere
+#[test]
+fn schedule_by_network() {
+    use super::types::DecisionConfig;
+    use crate::types::Network;
+
+    for network in [Network::Forknet, Network::Mainnet, Network::Regtest] {
+        assert_eq!(
+            DecisionConfig::for_network(network, None).unwrap(),
+            DecisionConfig::Quarters
+        );
+    }
+    let signet = DecisionConfig::for_network(Network::Signet, None).unwrap();
+    assert_eq!(signet.length(), 86_400);
+    assert_eq!(signet.nominal_blocks(), 144);
+    assert_eq!(
+        DecisionConfig::for_network(Network::Regtest, Some(10))
+            .unwrap()
+            .blocks_per_period(),
+        Some(10)
+    );
+}
+
+/// The block schedule is refused off regtest, and with zero blocks
+#[test]
+fn testing_flag_regtest_only() {
+    use super::types::DecisionConfig;
+    use crate::types::Network;
+
+    assert!(DecisionConfig::for_network(Network::Signet, Some(10)).is_err());
+    assert!(DecisionConfig::for_network(Network::Mainnet, Some(10)).is_err());
+    assert!(DecisionConfig::for_network(Network::Forknet, Some(10)).is_err());
+    assert!(DecisionConfig::for_network(Network::Regtest, Some(0)).is_err());
+}
+
+/// The reveal window is a thirteenth of the period, and never zero
+#[test]
+fn reveal_window_scales() {
+    use super::types::DecisionConfig;
+    use crate::types::Network;
+    use std::num::NonZeroU32;
+
+    assert_eq!(DecisionConfig::Quarters.reveal_window(), 7 * 24 * 3600);
+    assert_eq!(
+        DecisionConfig::for_network(Network::Signet, None)
+            .unwrap()
+            .reveal_window(),
+        6_646
+    );
+    let blocks = |blocks| {
+        DecisionConfig::Blocks(NonZeroU32::new(blocks).unwrap()).reveal_window()
+    };
+    assert_eq!(blocks(10), 1);
+    assert_eq!(blocks(144), 11);
 }

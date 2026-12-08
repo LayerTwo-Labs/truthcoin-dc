@@ -1,6 +1,7 @@
+use crate::math::decisions::SECONDS_PER_BLOCK;
 use crate::math::voting::constants::BITCOIN_HIVEMIND_NEUTRAL_VALUE;
 use crate::state::Error;
-use crate::types::{SECONDS_PER_QUARTER, Txid};
+use crate::types::{Network, SECONDS_PER_QUARTER, Txid};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
@@ -452,55 +453,100 @@ pub struct DecisionEntry {
 
 pub(crate) const FUTURE_PERIODS: u32 = 20;
 pub(crate) const INITIAL_DECISIONS_PER_PERIOD: u64 = 500;
-pub(crate) const REVEAL_WINDOW_SECONDS: u32 = 7 * 24 * 3600;
-pub(crate) const REVEAL_WINDOW_BLOCKS: u32 = 1;
+const SIGNET_PERIOD_SECONDS: NonZeroU32 = NonZeroU32::new(86_400).unwrap();
+/// Signet periods end at 01:00 UTC, 8 pm Eastern Standard Time
+const SIGNET_PERIOD_OFFSET_SECONDS: u32 = 3_600;
+/// The reveal window is this fraction of a period: 7 days of a quarter
+const REVEAL_WINDOW_DIVISOR: u32 = 13;
 
-#[derive(Clone, Debug)]
-pub struct DecisionConfig {
-    pub is_blocks: bool,
-    pub quantity: u32,
-}
-
-impl Default for DecisionConfig {
-    fn default() -> Self {
-        Self::production()
-    }
+/// How a network divides time into periods. Every other period-dependent
+/// length derives from [`Self::length`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum DecisionConfig {
+    /// UTC calendar quarters
+    #[default]
+    Quarters,
+    /// Periods of `length` seconds, cut at multiples of `length` plus
+    /// `offset` in UTC
+    Seconds { length: NonZeroU32, offset: u32 },
+    /// Periods of a number of sidechain blocks
+    Blocks(NonZeroU32),
 }
 
 impl DecisionConfig {
-    /// Calendar quarters. `quantity` is a quarter's nominal length, which
-    /// only sets the reprice interval; period boundaries follow the calendar.
-    pub fn production() -> Self {
-        Self {
-            is_blocks: false,
-            quantity: SECONDS_PER_QUARTER as u32,
-        }
-    }
-
-    pub fn testing(blocks_per_period: NonZeroU32) -> Self {
-        Self {
-            is_blocks: true,
-            quantity: blocks_per_period.get(),
+    /// The schedule of a network. `testing_blocks` is accepted on regtest
+    /// only.
+    pub fn for_network(
+        network: Network,
+        testing_blocks: Option<u32>,
+    ) -> Result<Self, Error> {
+        let Some(blocks) = testing_blocks else {
+            return Ok(match network {
+                Network::Forknet | Network::Mainnet | Network::Regtest => {
+                    Self::Quarters
+                }
+                Network::Signet => Self::Seconds {
+                    length: SIGNET_PERIOD_SECONDS,
+                    offset: SIGNET_PERIOD_OFFSET_SECONDS,
+                },
+            });
+        };
+        match network {
+            Network::Regtest => NonZeroU32::new(blocks)
+                .map(Self::Blocks)
+                .ok_or_else(|| Error::InvalidTransaction {
+                    reason: "decision_config_testing blocks_per_period \
+                             must be > 0"
+                        .into(),
+                }),
+            Network::Forknet | Network::Mainnet | Network::Signet => {
+                Err(Error::InvalidTransaction {
+                    reason: "decision_config_testing is for regtest only"
+                        .into(),
+                })
+            }
         }
     }
 
     pub fn is_blocks_mode(&self) -> bool {
-        self.is_blocks
-    }
-
-    pub fn reveal_window(&self) -> u32 {
-        if self.is_blocks {
-            REVEAL_WINDOW_BLOCKS
-        } else {
-            REVEAL_WINDOW_SECONDS
+        match self {
+            Self::Blocks(_) => true,
+            Self::Quarters | Self::Seconds { .. } => false,
         }
     }
 
+    /// Nominal length of a period: blocks in blocks mode, seconds otherwise
+    pub fn length(&self) -> u32 {
+        match self {
+            Self::Quarters => SECONDS_PER_QUARTER as u32,
+            Self::Seconds { length, offset: _ } => length.get(),
+            Self::Blocks(blocks) => blocks.get(),
+        }
+    }
+
+    /// Length of the reveal window, in the unit of [`Self::length`]
+    pub fn reveal_window(&self) -> u32 {
+        (self.length() / REVEAL_WINDOW_DIVISOR).max(1)
+    }
+
     pub fn blocks_per_period(&self) -> Option<u32> {
-        if self.is_blocks {
-            Some(self.quantity)
+        self.is_blocks_mode().then(|| self.length())
+    }
+
+    /// Nominal number of sidechain blocks in a period
+    pub fn nominal_blocks(&self) -> u32 {
+        self.blocks_per_period().unwrap_or_else(|| {
+            (u64::from(self.length()) / SECONDS_PER_BLOCK) as u32
+        })
+    }
+
+    /// The value periods are measured against: the height in blocks mode,
+    /// the mainchain timestamp otherwise
+    pub fn clock(&self, timestamp: u64, block_height: Option<u32>) -> u64 {
+        if self.is_blocks_mode() {
+            u64::from(block_height.unwrap_or(0))
         } else {
-            None
+            timestamp
         }
     }
 }
@@ -528,9 +574,9 @@ pub fn period_to_string(
     config: &DecisionConfig,
     genesis_ts: u64,
 ) -> String {
-    if config.is_blocks {
-        format!("Testing Period {period_idx}")
-    } else {
-        period_to_name(period_idx, genesis_ts)
+    match config {
+        DecisionConfig::Quarters => period_to_name(period_idx, genesis_ts),
+        DecisionConfig::Seconds { .. } => format!("Period {period_idx}"),
+        DecisionConfig::Blocks(_) => format!("Testing Period {period_idx}"),
     }
 }

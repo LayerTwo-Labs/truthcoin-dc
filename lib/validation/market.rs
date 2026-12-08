@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::state::Error;
 use crate::state::decisions::{DecisionId, DecisionType};
-use crate::state::markets::{DimensionSpec, MarketState};
+use crate::state::markets::{
+    DimensionSpec, MIN_STEP_FEE_SATS, Market, MarketId, MarketState,
+    block::{check_send_shares, existing_market},
+};
 use crate::types::{Address, DecisionClaimEntry, FilledTransaction};
 use sneed::RoTxn;
 
@@ -207,6 +210,17 @@ impl MarketValidator {
             return Err(Error::InvalidTransaction {
                 reason: format!(
                     "Trading fee must be between 0.0 and 1.0, got {fee}"
+                ),
+            });
+        }
+
+        if let Some(step_fee_sats) = view.step_fee_sats
+            && step_fee_sats < MIN_STEP_FEE_SATS
+        {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Step fee must be at least {MIN_STEP_FEE_SATS} sats, got \
+                     {step_fee_sats}"
                 ),
             });
         }
@@ -483,6 +497,77 @@ impl MarketValidator {
         Ok(())
     }
 
+    pub(super) fn trading_market(
+        state: &crate::state::State,
+        rotxn: &RoTxn,
+        market_id: &MarketId,
+    ) -> Result<Market, Error> {
+        let market = existing_market(state, rotxn, market_id)?;
+        if market.state() != MarketState::Trading {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Market not in trading state (current: {:?})",
+                    market.state()
+                ),
+            });
+        }
+        Ok(market)
+    }
+
+    pub fn validate_send_shares(
+        state: &crate::state::State,
+        rotxn: &RoTxn,
+        tx: &FilledTransaction,
+    ) -> Result<(), Error> {
+        let send =
+            tx.send_shares().ok_or_else(|| Error::InvalidTransaction {
+                reason: "Not a send shares transaction".to_string(),
+            })?;
+
+        let market = Self::trading_market(state, rotxn, &send.market_id)?;
+
+        let tradeable = usize::try_from(send.outcome_index)
+            .is_ok_and(|outcome| outcome < market.shares().len());
+        if !tradeable {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Outcome {} is not a tradeable outcome",
+                    send.outcome_index
+                ),
+            });
+        }
+
+        if send.shares == 0 {
+            return Err(Error::InvalidTransaction {
+                reason: format!("Invalid share amount {}", send.shares),
+            });
+        }
+
+        if send.sender == send.dest {
+            return Err(Error::InvalidTransaction {
+                reason: "Cannot send shares to self".to_string(),
+            });
+        }
+
+        super::VoteValidator::validate_actor_identity(tx, send.sender)?;
+
+        check_send_shares(state, rotxn, tx)?;
+
+        if send.step_fee_sats != market.step_fee_sats {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Step fee {} sats does not match the market's {} sats",
+                    send.step_fee_sats, market.step_fee_sats
+                ),
+            });
+        }
+
+        super::validate_fee_floor(
+            tx,
+            bitcoin::Amount::from_sat(send.step_fee_sats),
+        )
+    }
+
     pub fn validate_amplify_beta(
         state: &crate::state::State,
         rotxn: &RoTxn,
@@ -675,7 +760,8 @@ mod tests {
             .map_size(16 * 1024 * 1024)
             .max_dbs(crate::state::State::NUM_DBS);
         let env = unsafe { sneed::Env::open(&options, dir.path()) }.unwrap();
-        let state = crate::state::State::new(&env, None, true).unwrap();
+        let state =
+            crate::state::State::new(&env, Default::default(), true).unwrap();
 
         let maker = Address([1; 20]);
         let decision_id = DecisionId::new(false, 1, 0).unwrap();
@@ -733,6 +819,7 @@ mod tests {
                     dimension_specs,
                     new_claims: Vec::new(),
                     trading_fee: None,
+                    step_fee_sats: None,
                     tx_pow_hash_selector: None,
                     tx_pow_ordering: None,
                     tx_pow_difficulty: None,
@@ -837,6 +924,7 @@ mod tests {
                     dimension_specs,
                     new_claims: vec![],
                     trading_fee: None,
+                    step_fee_sats: None,
                     tx_pow_hash_selector: None,
                     tx_pow_ordering: None,
                     tx_pow_difficulty: None,
@@ -860,7 +948,7 @@ mod tests {
         opts.map_size(64 * 1024 * 1024)
             .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-        let state = State::new(&env, None, true).unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
 
         let maker = Address([7; 20]);
         let decision_id = DecisionId::new(false, 1, 0).unwrap();
@@ -907,6 +995,60 @@ mod tests {
             .is_err()
         );
     }
+
+    /// A market creation naming a step fee below the minimum is rejected
+    #[test]
+    fn step_fee_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.map_size(64 * 1024 * 1024)
+            .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
+        let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
+
+        let maker = Address([7; 20]);
+        let decision_id = DecisionId::new(false, 1, 0).unwrap();
+        let mut rwtxn = env.write_txn().unwrap();
+        state
+            .decisions()
+            .claim_decision(
+                &mut rwtxn,
+                decision_id,
+                Decision::new(
+                    maker.0,
+                    DecisionType::Binary,
+                    "decision".into(),
+                    String::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap(),
+                Txid(Hash::from([2; 32])),
+                None,
+            )
+            .unwrap();
+        rwtxn.commit().unwrap();
+        let rotxn = env.read_txn().unwrap();
+
+        let specs = vec![DimensionSpec::Single(decision_id)];
+        let treasury = generate_market_treasury_address(&compute_market_id(
+            "title", "", &maker, &specs,
+        ));
+        let mut tx = create_market_tx(maker, specs, treasury);
+        let mut created = |step_fee| {
+            let Some(TransactionData::CreateMarket { step_fee_sats, .. }) =
+                &mut tx.transaction.data
+            else {
+                unreachable!()
+            };
+            *step_fee_sats = Some(step_fee);
+            MarketValidator::validate_market_creation(&state, &rotxn, &tx, None)
+        };
+        created(MIN_STEP_FEE_SATS).unwrap();
+        assert!(created(MIN_STEP_FEE_SATS - 1).is_err());
+    }
+
     fn check_market_fee(decision_type: DecisionType, new_claim: bool) {
         use crate::types::{ClaimDecisionPayload, DecisionClaimEntry};
 
@@ -914,7 +1056,7 @@ mod tests {
         let mut options = heed::EnvOpenOptions::new().read_txn_without_tls();
         options.map_size(16 * 1024 * 1024).max_dbs(State::NUM_DBS);
         let env = unsafe { sneed::Env::open(&options, dir.path()) }.unwrap();
-        let state = State::new(&env, None, true).unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
         let maker = Address([7; 20]);
         let decision_id = DecisionId::new(true, 1, 0).unwrap();
         let labels = match &decision_type {
@@ -1123,7 +1265,7 @@ mod tests {
         opts.map_size(64 * 1024 * 1024)
             .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-        let state = State::new(&env, None, true).unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
         let mut rwtxn = env.write_txn().unwrap();
         state
             .put_timestamps_for_test(&mut rwtxn, 1000, 1000)
@@ -1189,7 +1331,7 @@ mod tests {
         opts.map_size(64 * 1024 * 1024)
             .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-        let state = State::new(&env, None, true).unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
         let mut rwtxn = env.write_txn().unwrap();
         state
             .put_timestamps_for_test(&mut rwtxn, 1000, 1000)
@@ -1252,7 +1394,7 @@ mod tests {
         opts.map_size(64 * 1024 * 1024)
             .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-        let state = State::new(&env, None, true).unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
 
         use crate::state::voting::period_calculator::{
             utc_quarter, utc_quarter_start,

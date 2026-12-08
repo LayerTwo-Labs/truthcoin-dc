@@ -3,6 +3,7 @@
 /// Exported for convenience
 pub use typewit;
 
+pub mod channels;
 pub mod markets;
 mod schema;
 
@@ -96,6 +97,10 @@ pub mod node {
         TxData, TxIn, Txid, Votecoin, VotecoinOffer, WithdrawalBundle,
         WithdrawalBundleStatus,
         authorization::Signature,
+        channel::{
+            Channel, ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+            Party, PendingClose, SettledPayout, SignedChannelState,
+        },
         decision::DecisionType,
         market::MarketId,
         net::{Peer, PeerAddress, PeerConnectionStatus},
@@ -106,6 +111,7 @@ pub mod node {
     use utoipa::ToSchema;
 
     use crate::{
+        channels::ListedChannel,
         markets::{
             BallotItem, CalculateInitialLiquidityRequest, ConsensusResults,
             DecisionContentInfo, DecisionDetails, DecisionFilter, DecisionInfo,
@@ -255,8 +261,14 @@ pub mod node {
                 ClaimDecisionPayload, Coinbase, CoinbaseTxid,
                 DecisionClaimEntry, Header, M6id, MerkleRoot, Output,
                 OutputContent, ShareDelta, SignedOffer, Transaction, TxData,
-                Txid, Votecoin, VotecoinOffer, authorization::Signature,
-                market::MarketId, transaction::Outputs,
+                Txid, Votecoin, VotecoinOffer,
+                authorization::Signature,
+                channel::{
+                    ChannelBalance, ChannelId, ChannelState, ChannelStateType,
+                    SignedChannelState,
+                },
+                market::MarketId,
+                transaction::Outputs,
             };
             use typewit::const_marker::Bool;
             use utoipa::ToSchema;
@@ -292,10 +304,12 @@ pub mod node {
             /// manually
             #[open_api(ref_schemas[
                 Address, Authorization, BallotItem, Block, BlockHash,
-                BlockVerbose, Body, BodyVerbose, ClaimDecisionPayload, Coinbase,
+                BlockVerbose, Body, BodyVerbose, ChannelBalance, ChannelId,
+                ChannelState, ChannelStateType, ClaimDecisionPayload, Coinbase,
                 CoinbaseTxid, DecisionClaimEntry, Header, M6id, MarketId, MerkleRoot,
                 Output, OutputContent, Outputs, Signature, Transaction,
-                ShareDelta, SignedOffer, TransactionVerbose, TxData, Txid,
+                ShareDelta, SignedChannelState, SignedOffer,
+                TransactionVerbose, TxData, Txid,
                 Votecoin, VotecoinOffer, schema::BitcoinAddr,
                 schema::BitcoinBlockHash, schema::BitcoinOutPoint,
                 schema::UtreexoNodeHash, schema::UtreexoProof,
@@ -375,6 +389,8 @@ pub mod node {
         ref_schemas[
             Address, Authorization, BallotItem, BlockHash, BlockIndexOutput,
             BlockIndexSpend, BlockIndexTx, Body,
+            Channel, ChannelBalance, ChannelId, ChannelState,
+            ChannelStateType, Party, PendingClose, SettledPayout,
             ClaimDecisionPayload, Coinbase, CoinbaseTxid, ConsensusResults,
             DecisionClaimEntry,
             DecisionContentInfo, DecisionInfo, DecisionState, DecisionSummary,
@@ -384,7 +400,8 @@ pub mod node {
             MerkleRoot, OfferId, OutPoint, Output,
             OutputContent, Outputs, ParticipationStats, PeerConnectionStatus,
             PeriodStats, ScoreChange, SharePosition, Signature, SpentOutput,
-            ShareDelta, SignedOffer, Transaction, TxData, TxIn, Txid,
+            ShareDelta, SignedChannelState, SignedOffer, Transaction,
+            TxData, TxIn, Txid,
             Votecoin, VotecoinOffer, WinningOutcome, WithdrawalBundle,
             WithdrawalBundleInfo, WithdrawalBundleStatus, schema::BitcoinAddr,
             schema::BitcoinBlockHash, schema::BitcoinOutPoint,
@@ -511,6 +528,22 @@ pub mod node {
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "list_mempool")]
         async fn list_mempool(&self) -> RpcResult<Vec<MempoolTx>>;
+
+        /// Get a channel by its id
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_get")]
+        async fn channel_get(
+            &self,
+            channel_id: ChannelId,
+        ) -> RpcResult<Option<Channel>>;
+
+        /// List the open channels, or those `party` is a party of
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_list")]
+        async fn channel_list(
+            &self,
+            party: Option<Address>,
+        ) -> RpcResult<Vec<ListedChannel>>;
 
         /// List the votecoin sell offers on the board, cheapest price per
         /// votecoin first
@@ -722,6 +755,11 @@ pub mod wallet {
         OutputContent, PointedOutput, ShareDelta, SignedOffer, Transaction,
         TxData, Txid, VerifyingKey, Votecoin, VotecoinOffer,
         authorization::{Dst, Signature},
+        channel::{
+            Channel, ChannelBalance, ChannelId, ChannelRecord, ChannelState,
+            ChannelStateType, ChannelTrade, Party, PendingClose, SettledPayout,
+            SignedChannelState,
+        },
         market::MarketId,
         transaction::Outputs,
         wallet::{Balance, TransferDests},
@@ -729,13 +767,18 @@ pub mod wallet {
     use utoipa::ToSchema;
 
     use crate::{
+        channels::{
+            ChannelBackup, ChannelCloseRequest, ChannelOpenRequest,
+            ChannelOpenResponse, ChannelProposal, ChannelPunishRequest,
+            OwnChannel, OwnChannels,
+        },
         markets::{
             BallotItem, ClaimedDecisionInfo, CreateTradeRequest,
             CreateTradeResponse, DecisionClaimItem, DecisionClaimRequest,
             DecisionClaimResponse, DimensionInput, MarketAmplifyBetaRequest,
             MarketBuyRequest, MarketBuyResponse, MarketCreateRequest,
             MarketCreateResponse, MarketSellRequest, MarketSellResponse,
-            MarketTradeRequest, MarketTradeResponse,
+            MarketSendSharesRequest, MarketTradeRequest, MarketTradeResponse,
         },
         open_api, schema,
     };
@@ -753,10 +796,13 @@ pub mod wallet {
 
     #[open_api(ref_schemas[
         Address, Authorization, BallotItem, Block, BlockHash, Body,
+        Channel, ChannelBalance, ChannelId, ChannelRecord, ChannelState,
+        ChannelStateType, OwnChannel, Party, PendingClose, SettledPayout,
         ClaimDecisionPayload, ClaimedDecisionInfo, Coinbase, CoinbaseTxid,
         DecisionClaimEntry, DecisionClaimItem, DimensionInput, Header, M6id, MarketId,
         MerkleRoot, OutPoint, Output, OutputContent, Outputs, Signature,
-        ShareDelta, SignedOffer, Transaction, TxData, Txid, Votecoin,
+        ShareDelta, SignedChannelState, SignedOffer, Transaction, TxData,
+        Txid, Votecoin,
         VotecoinOffer, schema::BitcoinAddr,
         schema::BitcoinBlockHash, schema::BitcoinOutPoint,
         schema::UtreexoNodeHash, schema::UtreexoProof,
@@ -1040,6 +1086,134 @@ pub mod wallet {
             &self,
             request: MarketTradeRequest,
         ) -> RpcResult<MarketTradeResponse>;
+
+        /// Build the transaction that opens a channel, funded by this
+        /// wallet. It is signed and sent when this wallet holds the key of
+        /// the party that puts shares in, or when no party does.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_open")]
+        async fn channel_open(
+            &self,
+            request: ChannelOpenRequest,
+        ) -> RpcResult<ChannelOpenResponse>;
+
+        /// Sign another wallet's channel opening as `party`, which puts
+        /// shares in without owning an input. Refuses an opening that does
+        /// not give `party` exactly `balance`, or that spends a coin of
+        /// this wallet.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_sign_actor")]
+        async fn channel_sign_actor(
+            &self,
+            transaction: Transaction,
+            party: Address,
+            balance: ChannelBalance,
+        ) -> RpcResult<Authorization>;
+
+        /// Sign and send the opening this wallet built for a channel, with
+        /// the actor proof of the party that puts shares in
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_send_open")]
+        async fn channel_send_open(
+            &self,
+            channel_id: ChannelId,
+            actor_proof: Authorization,
+        ) -> RpcResult<Txid>;
+
+        /// Drop an opening this wallet built, and what it recorded for the
+        /// channel. Only for a channel that never opened: one that is
+        /// neither on chain nor in the mempool.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_forget")]
+        async fn channel_forget(&self, channel_id: ChannelId) -> RpcResult<()>;
+
+        /// Every channel this wallet keeps a record of, with the channel
+        /// as it stands on chain, and the openings it has yet to send
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_list_mine")]
+        async fn channel_list_mine(&self) -> RpcResult<OwnChannels>;
+
+        /// Every channel record of this wallet, to keep as a backup
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_export")]
+        async fn channel_export(&self) -> RpcResult<Vec<ChannelBackup>>;
+
+        /// Take channel records from a backup. Each is marked restored: its
+        /// party can leave the channel and punish the other party, and
+        /// neither signs nor posts. Returns the number of records taken.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_import")]
+        async fn channel_import(
+            &self,
+            records: Vec<ChannelBackup>,
+        ) -> RpcResult<u32>;
+
+        /// Build the next update of a channel that carries out `trade` for
+        /// the wallet party `party`, and the lock-in that follows it. Both
+        /// are unsigned. A trade with its lock-in costs two step fees.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_propose")]
+        async fn channel_propose(
+            &self,
+            channel_id: ChannelId,
+            party: Address,
+            trade: ChannelTrade,
+        ) -> RpcResult<ChannelProposal>;
+
+        /// What the wallet party `party` signed, holds and posted for a
+        /// channel.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_record")]
+        async fn channel_record(
+            &self,
+            channel_id: ChannelId,
+            party: Address,
+        ) -> RpcResult<Option<ChannelRecord>>;
+
+        /// Sign a channel state as the wallet party `signer`. Refuses a
+        /// state that could make the signer guilty.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_sign")]
+        async fn channel_sign(
+            &self,
+            state: ChannelState,
+            signer: Address,
+        ) -> RpcResult<SignedChannelState>;
+
+        /// Check a state the other party signed and keep it. Returns
+        /// whether the wallet now holds proof that the other party is guilty.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_store")]
+        async fn channel_store(
+            &self,
+            state: SignedChannelState,
+        ) -> RpcResult<bool>;
+
+        /// Post a state of a channel, or pay the channel out
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_close")]
+        async fn channel_close(
+            &self,
+            request: ChannelCloseRequest,
+        ) -> RpcResult<Txid>;
+
+        /// Show that a party of a channel broke its rules. The other party
+        /// takes the channel.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "channel_punish")]
+        async fn channel_punish(
+            &self,
+            request: ChannelPunishRequest,
+        ) -> RpcResult<Txid>;
+
+        /// Send shares of one outcome to another address, paying the market
+        /// its step fee
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "market_send_shares")]
+        async fn market_send_shares(
+            &self,
+            request: MarketSendSharesRequest,
+        ) -> RpcResult<String>;
 
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "market_amplify_beta")]

@@ -7,15 +7,20 @@ use std::{
 };
 
 use clap::{Arg, Parser};
-use truthcoin_dc::types::{Network, THIS_SIDECHAIN};
+use truthcoin_dc::{
+    types::{Network, THIS_SIDECHAIN},
+    validation::MIN_FEERATE_SATS_PER_BYTE,
+};
 
 use crate::util::saturating_pred_level;
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub add_peers: HashSet<truthcoin_dc::types::net::PeerAddress>,
+    /// Fee rate, in sat/byte, of the transactions the channel watcher sends
+    pub channel_watch_fee_rate: u64,
     pub datadir: PathBuf,
-    /// Blocks per voting period, for a test network
+    /// Blocks per voting period, on regtest
     pub decision_config_testing: Option<u32>,
     /// Credit the genesis votecoin to the genesis miner, for testing
     pub genesis_reputation_to_miner: bool,
@@ -44,6 +49,7 @@ impl Config {
     pub fn log_all_fields(&self, msg: &str) {
         let Self {
             add_peers,
+            channel_watch_fee_rate,
             datadir,
             decision_config_testing,
             genesis_reputation_to_miner,
@@ -72,6 +78,7 @@ impl Config {
         });
         tracing::info!(
             %add_peers,
+            %channel_watch_fee_rate,
             datadir = %datadir.display(),
             ?decision_config_testing,
             %genesis_reputation_to_miner,
@@ -199,16 +206,23 @@ pub(super) struct Cli {
     /// seed peers.
     #[arg(long = "add-peer")]
     add_peers: Vec<truthcoin_dc::types::net::PeerAddress>,
+    /// Fee rate, in sat/byte, of the transactions the wallet sends by
+    /// itself to answer a post in one of its channels. An answer cannot be
+    /// replaced once sent, so set this high enough to be mined within the
+    /// shortest window of the wallet's channels.
+    #[arg(default_value_t = MIN_FEERATE_SATS_PER_BYTE, long)]
+    channel_watch_fee_rate: u64,
     /// Data directory for storing blockchain data.
     /// Wallet data is stored here by default.
     #[command(flatten)]
     datadir: DatadirArg,
     /// Use block-based decision periods for testing (value = blocks per
-    /// period). If not set, uses time-based periods (production default).
+    /// period). Regtest only. If not set, the network sets the periods:
+    /// one day on signet, calendar quarters elsewhere.
     #[arg(long)]
     decision_config_testing: Option<u32>,
     /// Credit the genesis votecoin to the genesis miner instead of the
-    /// genesis voters, for testing
+    /// genesis voters, for testing. Regtest only.
     #[arg(hide = true, long)]
     genesis_reputation_to_miner: bool,
     /// If specified, the gui will not launch.
@@ -304,8 +318,13 @@ impl Cli {
                 "--mainchain-grpc-ca-cert needs an https --mainchain-grpc-url"
             );
         }
+        if self.genesis_reputation_to_miner && self.network != Network::Regtest
+        {
+            anyhow::bail!("--genesis-reputation-to-miner is for regtest only");
+        }
         Ok(Config {
             add_peers: HashSet::from_iter(self.add_peers),
+            channel_watch_fee_rate: self.channel_watch_fee_rate,
             datadir,
             decision_config_testing: self.decision_config_testing,
             genesis_reputation_to_miner: self.genesis_reputation_to_miner,
@@ -341,5 +360,24 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.network, Network::Mainnet);
+    }
+
+    /// Only regtest accepts the genesis-to-miner flag.
+    #[test]
+    fn genesis_miner_regtest_only() {
+        let config = |network: &str| {
+            Cli::try_parse_from([
+                "truthcoin",
+                "--datadir=/tmp/truthcoin-cli-test",
+                "--genesis-reputation-to-miner",
+                network,
+            ])
+            .unwrap()
+            .get_config()
+        };
+        assert!(config("--network=regtest").is_ok());
+        assert!(config("--network=signet").is_err());
+        assert!(config("--network=forknet").is_err());
+        assert!(config("--network=mainnet").is_err());
     }
 }

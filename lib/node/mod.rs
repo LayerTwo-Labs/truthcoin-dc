@@ -35,6 +35,7 @@ use crate::{
         OutputContent, SpentOutput, Tip, Transaction, TxIn, Txid,
         WithdrawalBundle,
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
+        channel::ChannelId,
         net::{Peer, PeerAddress, ResolvedPeerAddress},
         proto::{self, mainchain},
         state::MarketUtxoChanges,
@@ -290,7 +291,10 @@ where
         };
         let state = State::new(
             &env,
-            decision_config_testing,
+            state::decisions::DecisionConfig::for_network(
+                network,
+                decision_config_testing,
+            )?,
             genesis_reputation_to_miner,
         )?;
         let archive = Archive::new(&env)?;
@@ -876,6 +880,7 @@ where
         let mut spent_utxos = HashSet::new();
         let mut selected_votes = HashSet::new();
         let mut sealing_voters = HashSet::new();
+        let mut selected_channels = HashSet::new();
         let mut transfer_parties = HashSet::new();
         let mut trades = TradeSimulation::default();
         let mut reputation = HashMap::new();
@@ -892,7 +897,12 @@ where
         };
         for transaction in transactions {
             let transaction_sigops = transaction.authorizations.len()
-                + usize::from(transaction.actor_proof.is_some());
+                + usize::from(transaction.actor_proof.is_some())
+                + transaction
+                    .transaction
+                    .data
+                    .as_ref()
+                    .map_or(0, crate::types::TxData::channel_sigops);
             if sigops + transaction_sigops > sigops_limit {
                 continue;
             }
@@ -905,6 +915,10 @@ where
             let ballot_key =
                 crate::validation::vote::ballot_key(&transaction.transaction);
             if ballot_key.is_some_and(|key| selected_votes.contains(&key)) {
+                continue;
+            }
+            let channel_id = transaction.transaction.channel_id();
+            if channel_id.is_some_and(|id| selected_channels.contains(&id)) {
                 continue;
             }
             let sealing_voter = match ballot_key {
@@ -1030,6 +1044,7 @@ where
                     .cloned(),
             );
             selected_votes.extend(ballot_key);
+            selected_channels.extend(channel_id);
             sealing_voters.extend(sealing_voter);
             transfer_parties.extend(transfer.into_iter().flatten());
             returned_transactions.push(filled_transaction);
@@ -2034,6 +2049,57 @@ where
     ) -> Result<Option<crate::state::Market>, Error> {
         let rotxn = self.env.read_txn()?;
         Ok(self.state.markets().get_market(&rotxn, market_id)?)
+    }
+
+    /// The output each input of a transaction spends, where this node
+    /// knows it: an unspent confirmed output, or an output of a mempool
+    /// transaction
+    pub fn try_get_spent_outputs(
+        &self,
+        transaction: &Transaction,
+    ) -> Result<Vec<Option<Output>>, Error> {
+        let rotxn = self.env.read_txn()?;
+        let mut unconfirmed =
+            self.mempool.unconfirmed_outputs(&rotxn, transaction)?;
+        transaction
+            .inputs
+            .iter()
+            .map(|(outpoint, _)| {
+                if let Some(output) = unconfirmed.remove(outpoint) {
+                    return Ok(Some(output));
+                }
+                Ok(self
+                    .state
+                    .utxos
+                    .try_get(&rotxn, &OutPointKey::from(outpoint))
+                    .map_err(state::Error::from)?)
+            })
+            .collect()
+    }
+
+    /// Whether the mempool holds a transaction of a channel
+    pub fn has_pending_channel_tx(
+        &self,
+        channel_id: &ChannelId,
+    ) -> Result<bool, Error> {
+        let rotxn = self.env.read_txn()?;
+        Ok(self.mempool.has_pending_channel_tx(&rotxn, channel_id)?)
+    }
+
+    pub fn try_get_channel(
+        &self,
+        channel_id: &ChannelId,
+    ) -> Result<Option<state::channels::Channel>, Error> {
+        let rotxn = self.env.read_txn()?;
+        Ok(self.state.try_get_channel(&rotxn, channel_id)?)
+    }
+
+    pub fn get_channels(
+        &self,
+        party: Option<Address>,
+    ) -> Result<Vec<(ChannelId, state::channels::Channel)>, Error> {
+        let rotxn = self.env.read_txn()?;
+        Ok(self.state.get_channels(&rotxn, party)?)
     }
 
     pub fn get_market_by_id_with_state(

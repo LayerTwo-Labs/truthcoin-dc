@@ -22,6 +22,7 @@ pub use block_index::{
     BlockIndex, BlockIndexEvents, BlockIndexOutput, BlockIndexSpend,
     BlockIndexTx, MempoolTx,
 };
+pub mod channel;
 pub mod decision;
 pub mod error;
 pub use error::{

@@ -682,6 +682,7 @@ impl CreateMarket {
             dimensions: resolved_dimensions_str,
             beta: None,
             trading_fee,
+            step_fee_sats: None,
             initial_liquidity,
             category_option_counts,
             tx_pow_hash_selector: pow_selector,

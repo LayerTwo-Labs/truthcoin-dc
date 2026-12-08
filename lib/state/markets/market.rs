@@ -8,7 +8,8 @@ use crate::types::Address;
 use crate::types::hashes;
 
 use super::types::{
-    DEFAULT_TRADING_FEE, DimensionSpec, MarketError, MarketId, MarketState,
+    DEFAULT_STEP_FEE_SATS, DEFAULT_TRADING_FEE, DimensionSpec, MarketError,
+    MarketId, MarketState,
 };
 use crate::math::lmsr::MAX_OUTCOMES;
 use crate::math::markets;
@@ -32,6 +33,7 @@ pub struct Market {
     pub storage_fee_sats: u64,
     pub market_state: MarketState,
     pub trading_fee: f64,
+    pub step_fee_sats: u64,
     pub liquidity_base_sats: u64,
     #[serde(with = "ndarray_1d_i64_serde")]
     pub shares: Array<i64, Ix1>,
@@ -109,6 +111,7 @@ pub struct MarketBuilder {
     creator_address: Address,
     dimension_specs: Option<Vec<DimensionSpec>>,
     trading_fee: f64,
+    step_fee_sats: u64,
     tx_pow_hash_selector: u8,
     tx_pow_ordering: u8,
     tx_pow_difficulty: u8,
@@ -123,6 +126,7 @@ impl MarketBuilder {
             creator_address,
             dimension_specs: None,
             trading_fee: DEFAULT_TRADING_FEE,
+            step_fee_sats: DEFAULT_STEP_FEE_SATS,
             tx_pow_hash_selector: 0,
             tx_pow_ordering: 0,
             tx_pow_difficulty: 0,
@@ -136,6 +140,11 @@ impl MarketBuilder {
 
     pub fn with_fee(mut self, fee: f64) -> Self {
         self.trading_fee = fee;
+        self
+    }
+
+    pub fn with_step_fee(mut self, step_fee_sats: u64) -> Self {
+        self.step_fee_sats = step_fee_sats;
         self
     }
 
@@ -193,6 +202,7 @@ impl MarketBuilder {
             all_decisions,
             state_combos,
             self.trading_fee,
+            self.step_fee_sats,
             created_at_height,
             expires_at_height,
             decisions,
@@ -288,6 +298,7 @@ impl Market {
         decision_ids: Vec<DecisionId>,
         state_combos: Vec<Vec<usize>>,
         trading_fee: f64,
+        step_fee_sats: u64,
         created_at_height: u32,
         expires_at_height: Option<u32>,
         decisions: &HashMap<DecisionId, Decision>,
@@ -314,6 +325,7 @@ impl Market {
             storage_fee_sats: 0,
             market_state: MarketState::Trading,
             trading_fee,
+            step_fee_sats,
             liquidity_base_sats: 0,
             shares: Array::zeros(0),
             final_prices: Array::zeros(0),

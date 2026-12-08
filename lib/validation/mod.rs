@@ -1,3 +1,4 @@
+pub mod channel;
 pub mod decision;
 pub mod market;
 pub mod offer;
@@ -14,11 +15,13 @@ use crate::{
         decisions::{Decision, DecisionId},
     },
     types::{
-        AmountOverflowError, ComputeFeeError, FilledTransaction, Hash,
-        OutPoint, Output, OutputContent, Transaction, TransactionData,
+        AmountOverflowError, AmountUnderflowError, ComputeFeeError,
+        FilledTransaction, Hash, OutPoint, Output, OutputContent, Transaction,
+        TransactionData,
     },
 };
 
+pub use channel::ChannelValidator;
 pub use decision::DecisionValidator;
 pub use market::{MarketStateValidator, MarketValidator};
 pub use offer::OfferValidator;
@@ -228,11 +231,18 @@ pub fn miner_fee(
         )
         .map_err(Error::BincodeSerialize);
     }
-    tx_fee(filled_tx)
+    let fee = tx_fee(filled_tx)?;
+    match filled_tx.send_shares() {
+        Some(send) => Ok(fee
+            .checked_sub(bitcoin::Amount::from_sat(send.step_fee_sats))
+            .ok_or(AmountUnderflowError)?),
+        None => Ok(fee),
+    }
 }
 
-/// Run the market checks for a transaction. Returns the miner fee of a trade
-/// or an amplify beta transaction, and `None` for any other transaction.
+/// Run the market checks for a transaction. Returns the miner fee of a
+/// trade, an amplify beta or a send shares transaction, and `None` for any
+/// other transaction.
 pub(crate) fn validate_market_transaction(
     state: &State,
     rotxn: &RoTxn,
@@ -294,6 +304,19 @@ pub(crate) fn validate_market_transaction(
                 .map_err(Error::BincodeSerialize)?,
         ));
     }
+    if tx.is_send_shares() {
+        MarketValidator::validate_send_shares(state, rotxn, tx)?;
+        return Ok(Some(miner_fee(tx)?));
+    }
+    if tx.is_channel_open() {
+        ChannelValidator::validate_open(state, rotxn, tx)?;
+    }
+    if tx.is_channel_close() {
+        ChannelValidator::validate_close(state, rotxn, tx, override_height)?;
+    }
+    if tx.is_channel_punish() {
+        ChannelValidator::validate_punish(state, rotxn, tx)?;
+    }
     if tx.is_submit_ballot() {
         VoteValidator::validate_ballot(state, rotxn, tx, override_height)?;
     }
@@ -328,6 +351,24 @@ pub fn check_duplicate_offer_closes(
         if !closed.insert(offer_id) {
             return Err(Error::InvalidTransaction {
                 reason: format!("Block closes offer {offer_id} more than once"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reject a block with two transactions for one channel
+pub fn check_duplicate_channel_txs(
+    transactions: &[Transaction],
+) -> Result<(), Error> {
+    let mut channels = HashSet::new();
+    for channel_id in transactions.iter().filter_map(Transaction::channel_id) {
+        if !channels.insert(channel_id) {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Block holds more than one transaction for channel \
+                     {channel_id}"
+                ),
             });
         }
     }
@@ -463,7 +504,7 @@ mod tests {
         opts.map_size(64 * 1024 * 1024)
             .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-        let state = State::new(&env, None, true).unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
         let archive = Archive::new(&env).unwrap();
         let tx = FilledTransaction {
             transaction: Transaction {
@@ -571,6 +612,74 @@ mod tests {
         );
         super::check_duplicate_offer_closes(&[take(1), take(2), cancel(3)])
             .unwrap();
+    }
+
+    /// A block holds one transaction per channel, its opening included
+    #[test]
+    fn duplicate_channel_txs() {
+        use crate::types::{
+            OutPoint, Txid,
+            channel::{ChannelBalance, ChannelId},
+        };
+
+        let spending = |seed: u8, data| Transaction {
+            inputs: vec![(
+                OutPoint::Regular {
+                    txid: Txid([seed; 32]),
+                    vout: 0,
+                },
+                [0; 32],
+            )]
+            .into(),
+            data: Some(data),
+            ..Transaction::default()
+        };
+        let close = |seed, channel_id| {
+            spending(
+                seed,
+                TransactionData::ChannelClose {
+                    channel_id,
+                    closer: Address([1; 20]),
+                    state: None,
+                },
+            )
+        };
+        let balance = ChannelBalance {
+            sats: 1_000,
+            shares: vec![0, 0],
+        };
+        let open = spending(
+            9,
+            TransactionData::ChannelOpen {
+                market_id: crate::state::markets::MarketId::new([1; 6]),
+                parties: [Address([1; 20]), Address([2; 20])],
+                opening: [balance.clone(), balance],
+                window: 6,
+            },
+        );
+        let opened = open.channel_id().unwrap();
+        let other = ChannelId([7; 20]);
+
+        assert!(
+            super::check_duplicate_channel_txs(&[
+                close(1, other),
+                close(2, other)
+            ])
+            .is_err()
+        );
+        assert!(
+            super::check_duplicate_channel_txs(&[
+                open.clone(),
+                close(1, opened)
+            ])
+            .is_err()
+        );
+        super::check_duplicate_channel_txs(&[
+            open,
+            close(1, other),
+            close(2, ChannelId([8; 20])),
+        ])
+        .unwrap();
     }
 
     /// The miner fee excludes an amplify-beta deposit

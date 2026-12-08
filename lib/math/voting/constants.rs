@@ -1,5 +1,3 @@
-use crate::types::SECONDS_PER_QUARTER;
-
 pub const BITCOIN_HIVEMIND_NEUTRAL_VALUE: f64 = 0.5;
 pub const CONSENSUS_CATCH_TOLERANCE: f64 = 0.2;
 pub const SVD_NUMERICAL_TOLERANCE: f64 = 1e-10;
@@ -15,8 +13,6 @@ pub const REVEAL_TIER_MULTIPLIERS: [f64; 2] = [1.5, 1.25];
 pub const SCALED_MATCH_TOLERANCE: f64 = 0.01;
 pub const REPUTATION_MIN: f64 = 0.0;
 pub const REPUTATION_MAX: f64 = 1.0;
-/// Production period duration - re-exported from types for voting module use
-pub const PRODUCTION_PERIOD_DURATION_SECONDS: u64 = SECONDS_PER_QUARTER;
 pub const VOTING_STALENESS_BLOCKS: u64 = 10;
 pub const CONSENSUS_PRECISION_DECIMALS: u32 = 8;
 pub const REPUTATION_PRECISION_DECIMALS: u32 = 6;
@@ -82,19 +78,6 @@ mod tests {
     fn test_smoothing_alpha_valid() {
         assert!(REPUTATION_SMOOTHING_ALPHA > 0.0);
         assert!(REPUTATION_SMOOTHING_ALPHA < 1.0);
-    }
-
-    #[test]
-    fn test_period_duration_reasonable() {
-        let three_months_approx = 90 * 24 * 60 * 60;
-        let tolerance = 5 * 24 * 60 * 60;
-
-        assert!(
-            (PRODUCTION_PERIOD_DURATION_SECONDS as i64
-                - three_months_approx as i64)
-                .abs()
-                < tolerance as i64
-        );
     }
 
     #[test]

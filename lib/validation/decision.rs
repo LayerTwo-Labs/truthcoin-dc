@@ -314,7 +314,8 @@ mod tests {
         opts.map_size(64 * 1024 * 1024)
             .max_dbs(crate::state::State::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-        let state = crate::state::State::new(&env, None, true).unwrap();
+        let state =
+            crate::state::State::new(&env, Default::default(), true).unwrap();
         let mut rwtxn = env.write_txn().unwrap();
         state
             .put_timestamps_for_test(&mut rwtxn, 1000, 1000)

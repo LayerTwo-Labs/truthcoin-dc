@@ -110,6 +110,7 @@ impl Serialize for Signature {
 pub enum Dst {
     Transaction = 0,
     VotecoinOffer = 1,
+    ChannelState = 2,
     /// Arbitrary, non-protocol messages
     Arbitrary = u8::MAX,
 }
