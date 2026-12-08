@@ -42,8 +42,7 @@ impl PeriodPricing {
 }
 
 pub fn reprice_interval(cfg: &DecisionConfig) -> u32 {
-    let bp = math::blocks_per_period(cfg.is_blocks, cfg.quantity);
-    math::reprice_interval(bp)
+    math::reprice_interval(cfg.nominal_blocks())
 }
 
 pub fn apply_reprice_with_floor(
@@ -72,28 +71,22 @@ mod tests {
 
     #[test]
     fn reprice_interval_signet() {
-        let cfg = DecisionConfig {
-            is_blocks: false,
-            quantity: 86_400,
-        };
+        let cfg =
+            DecisionConfig::for_network(crate::types::Network::Signet, None)
+                .unwrap();
         assert_eq!(reprice_interval(&cfg), 28);
     }
 
     #[test]
     fn reprice_interval_production() {
-        let cfg = DecisionConfig {
-            is_blocks: false,
-            quantity: (3600 * 24 * 91) as u32,
-        };
+        let cfg = DecisionConfig::Quarters;
         assert_eq!(reprice_interval(&cfg), 2_620);
     }
 
     #[test]
     fn reprice_interval_blocks_mode() {
-        let cfg = DecisionConfig {
-            is_blocks: true,
-            quantity: 144,
-        };
+        let cfg =
+            DecisionConfig::Blocks(std::num::NonZeroU32::new(144).unwrap());
         assert_eq!(reprice_interval(&cfg), 28);
     }
 

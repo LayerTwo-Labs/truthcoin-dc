@@ -20,7 +20,7 @@ pub struct Config {
     /// Fee rate, in sat/byte, of the transactions the channel watcher sends
     pub channel_watch_fee_rate: u64,
     pub datadir: PathBuf,
-    /// Blocks per voting period, for a test network
+    /// Blocks per voting period, on regtest
     pub decision_config_testing: Option<u32>,
     /// Credit the genesis votecoin to the genesis miner, for testing
     pub genesis_reputation_to_miner: bool,
@@ -217,7 +217,8 @@ pub(super) struct Cli {
     #[command(flatten)]
     datadir: DatadirArg,
     /// Use block-based decision periods for testing (value = blocks per
-    /// period). If not set, uses time-based periods (production default).
+    /// period). Regtest only. If not set, the network sets the periods:
+    /// one day on signet, calendar quarters elsewhere.
     #[arg(long)]
     decision_config_testing: Option<u32>,
     /// Credit the genesis votecoin to the genesis miner instead of the

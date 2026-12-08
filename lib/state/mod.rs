@@ -1,9 +1,6 @@
 //! Sidechain state as of the current sidechain tip
 
-use std::{
-    collections::{HashMap, HashSet},
-    num::NonZeroU32,
-};
+use std::collections::{HashMap, HashSet};
 
 use fallible_iterator::FallibleIterator as _;
 use heed::types::SerdeBincode;
@@ -178,7 +175,7 @@ impl State {
 
     pub fn new<Tls>(
         env: &sneed::Env<Tls>,
-        decision_config_testing: Option<u32>,
+        decision_config: decisions::DecisionConfig,
         genesis_reputation_to_miner: bool,
     ) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
@@ -261,23 +258,8 @@ impl State {
         let genesis_timestamp =
             DatabaseUnique::create(env, &mut rwtxn, "genesis_timestamp")?;
         let reputation = reputation::ReputationDbs::new(env, &mut rwtxn)?;
-        let decisions = if let Some(blocks_per_period) = decision_config_testing
-        {
-            let nz = NonZeroU32::new(blocks_per_period).ok_or_else(|| {
-                Error::InvalidTransaction {
-                    reason: "decision_config_testing blocks_per_period \
-                             must be > 0"
-                        .into(),
-                }
-            })?;
-            decisions::Dbs::new_with_config(
-                env,
-                &mut rwtxn,
-                decisions::DecisionConfig::testing(nz),
-            )?
-        } else {
-            decisions::Dbs::new(env, &mut rwtxn)?
-        };
+        let decisions =
+            decisions::Dbs::new_with_config(env, &mut rwtxn, decision_config)?;
         let markets = MarketsDatabase::new(env, &mut rwtxn)?;
         let voting = VotingSystem::new(env, &mut rwtxn)?;
         let settlement_undo =
@@ -1557,7 +1539,7 @@ mod test {
         test_name: &str,
     ) -> anyhow::Result<(temp_dir::TempDir, sneed::Env, State)> {
         let (temp_dir, env) = temp_env(test_name)?;
-        let state = State::new(&env, None, true)?;
+        let state = State::new(&env, Default::default(), true)?;
         Ok((temp_dir, env, state))
     }
 
@@ -1786,7 +1768,7 @@ mod test {
     fn state_reopens_database() -> anyhow::Result<()> {
         let (_temp_dir, env, state) = fresh_state("state-reopen")?;
         drop(state);
-        State::new(&env, None, true)?;
+        State::new(&env, Default::default(), true)?;
         Ok(())
     }
 }

@@ -299,7 +299,7 @@ mod test {
             magic_bytes,
             resolved_address: server_connection.addr().into(),
             mempool: MemPool::new(&env)?,
-            state: State::new(&env, None, true)?,
+            state: State::new(&env, Default::default(), true)?,
             env,
         };
         let (_handle, info_rx) = handle(ctxt, server_connection);

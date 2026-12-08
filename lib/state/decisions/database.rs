@@ -525,11 +525,11 @@ impl Dbs {
     }
 
     pub fn is_testing_mode(&self) -> bool {
-        self.config.is_blocks
+        self.config.is_blocks_mode()
     }
 
     pub fn get_testing_blocks_per_period(&self) -> u32 {
-        self.config.quantity
+        self.config.length()
     }
 
     pub fn block_height_to_testing_period(&self, block_height: u32) -> u32 {

@@ -59,7 +59,7 @@ pub(super) fn trading_fixture() -> TradingFixture {
     opts.map_size(64 * 1024 * 1024)
         .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
     let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-    let state = State::new(&env, None, true).unwrap();
+    let state = State::new(&env, Default::default(), true).unwrap();
     let archive = Archive::new(&env).unwrap();
 
     let decision_id = DecisionId::new(true, 0, 0).unwrap();

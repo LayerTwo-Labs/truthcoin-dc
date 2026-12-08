@@ -45,35 +45,58 @@ pub(crate) fn utc_quarter_start(quarter: u64) -> u64 {
 /// Returns the 1-based period number for a given timestamp/block_height.
 ///
 /// This is the **single source of truth** for "what period are we in".
-/// In blocks mode: `height / quantity + 1`.
-/// In time mode: the calendar quarter (UTC) of `timestamp`, counting the
-/// quarter of `genesis_ts` as period 1.
+/// In blocks mode: `height / blocks + 1`.
+/// In time mode: the calendar quarter (UTC) or fixed-length period of
+/// `timestamp`, counting the period of `genesis_ts` as period 1.
 pub fn get_current_period(
     timestamp: u64,
     block_height: Option<u32>,
     genesis_ts: u64,
     config: &DecisionConfig,
 ) -> Result<u32, Error> {
-    if config.is_blocks {
-        let height = block_height.unwrap_or(0);
-        Ok(height
-            .checked_div(config.quantity)
-            .map(|v| v + 1)
-            .unwrap_or(0))
-    } else {
-        if genesis_ts == 0 {
-            return Ok(0);
+    match config {
+        DecisionConfig::Blocks(blocks) => {
+            Ok(block_height.unwrap_or(0) / blocks.get() + 1)
         }
-        Ok(utc_quarter(timestamp)
-            .checked_sub(utc_quarter(genesis_ts))
-            .map_or(0, |quarters| quarters as u32 + 1))
+        DecisionConfig::Quarters | DecisionConfig::Seconds { .. } => {
+            if genesis_ts == 0 {
+                return Ok(0);
+            }
+            Ok(time_period(config, timestamp)
+                .checked_sub(time_period(config, genesis_ts))
+                .map_or(0, |periods| periods as u32 + 1))
+        }
+    }
+}
+
+/// Periods since 1970 of a unix timestamp. Zero in blocks mode, which has
+/// no clock.
+fn time_period(config: &DecisionConfig, timestamp: u64) -> u64 {
+    match config {
+        DecisionConfig::Blocks(_) => 0,
+        DecisionConfig::Quarters => utc_quarter(timestamp),
+        DecisionConfig::Seconds { length, offset } => {
+            timestamp.saturating_sub(u64::from(*offset))
+                / u64::from(length.get())
+        }
+    }
+}
+
+/// Unix timestamp at which a period counted as in [`time_period`] starts
+fn time_period_start(config: &DecisionConfig, period: u64) -> u64 {
+    match config {
+        DecisionConfig::Blocks(_) => 0,
+        DecisionConfig::Quarters => utc_quarter_start(period),
+        DecisionConfig::Seconds { length, offset } => {
+            period * u64::from(length.get()) + u64::from(*offset)
+        }
     }
 }
 
 /// Display/consensus: returns (start, end) boundaries for a period.
 /// Used by GUI timers, RPC, and VotingPeriod construction for consensus.
-/// In time mode a period is a calendar quarter, from 00:00 UTC on its first
-/// day to 00:00 UTC on the first day of the next quarter.
+/// In time mode a period runs from its first second to the first second of
+/// the next period, in UTC.
 pub fn calculate_period_boundaries(
     period_index: u32,
     config: &DecisionConfig,
@@ -82,13 +105,19 @@ pub fn calculate_period_boundaries(
     if period_index == 0 {
         return (0, 0);
     }
-    if config.is_blocks {
-        let start_block = (period_index - 1) * config.quantity;
-        let end_block = period_index * config.quantity;
-        (start_block as u64, end_block as u64)
-    } else {
-        let quarter = utc_quarter(genesis_ts) + u64::from(period_index) - 1;
-        (utc_quarter_start(quarter), utc_quarter_start(quarter + 1))
+    match config {
+        DecisionConfig::Blocks(blocks) => {
+            let end_block = u64::from(period_index) * u64::from(blocks.get());
+            (end_block - u64::from(blocks.get()), end_block)
+        }
+        DecisionConfig::Quarters | DecisionConfig::Seconds { .. } => {
+            let period =
+                time_period(config, genesis_ts) + u64::from(period_index) - 1;
+            (
+                time_period_start(config, period),
+                time_period_start(config, period + 1),
+            )
+        }
     }
 }
 
@@ -101,16 +130,13 @@ pub fn reveal_window_closed(
     genesis_ts: u64,
     config: &DecisionConfig,
 ) -> bool {
+    if !config.is_blocks_mode() && genesis_ts == 0 {
+        return false;
+    }
     let (_, end) =
         calculate_period_boundaries(voting_period, config, genesis_ts);
-    let now = if config.is_blocks {
-        u64::from(block_height.unwrap_or(0))
-    } else if genesis_ts == 0 {
-        return false;
-    } else {
-        timestamp
-    };
-    now >= end + u64::from(config.reveal_window())
+    config.clock(timestamp, block_height)
+        >= end + u64::from(config.reveal_window())
 }
 
 /// Display only: determines period status from boundary timestamps.
@@ -171,11 +197,8 @@ pub fn calculate_voting_period(
     let decision_ids =
         get_decision_ids_for_period(rotxn, period_id, decisions_db)?;
 
-    let effective_current = if config.is_blocks {
-        current_height as u64
-    } else {
-        current_timestamp
-    };
+    let effective_current =
+        config.clock(current_timestamp, Some(current_height));
 
     let status = calculate_period_status(
         start_boundary,
@@ -226,11 +249,8 @@ pub fn get_all_active_periods(
         let (start_boundary, end_boundary) =
             calculate_period_boundaries(period_index, config, genesis_ts);
 
-        let effective_current = if config.is_blocks {
-            current_height as u64
-        } else {
-            current_timestamp
-        };
+        let effective_current =
+            config.clock(current_timestamp, Some(current_height));
 
         let status = calculate_period_status(
             start_boundary,
@@ -460,7 +480,7 @@ mod tests {
 
     #[test]
     fn test_current_period_blocks() {
-        let config = DecisionConfig::testing(TEN);
+        let config = DecisionConfig::Blocks(TEN);
 
         // Block 0-9 → period 1
         assert_eq!(get_current_period(0, Some(0), 0, &config).unwrap(), 1);
@@ -484,7 +504,7 @@ mod tests {
 
     #[test]
     fn test_current_period_time() {
-        let config = DecisionConfig::production();
+        let config = DecisionConfig::Quarters;
         let genesis_ts = OCT_29_2026 + 12 * 3600;
         let period = |timestamp| {
             get_current_period(timestamp, None, genesis_ts, &config).unwrap()
@@ -505,7 +525,7 @@ mod tests {
     /// Production periods are UTC calendar quarters from the genesis quarter
     #[test]
     fn periods_are_utc_quarters() {
-        let config = DecisionConfig::production();
+        let config = DecisionConfig::Quarters;
         let genesis_ts = OCT_29_2026 + 12 * 3600;
         let starts = [OCT_1_2026, JAN_1_2027, APR_1_2027, JUL_1_2027];
         for (period, bounds) in (1..).zip(starts.windows(2)) {
@@ -557,9 +577,9 @@ mod tests {
 
     #[test]
     fn test_claimed_to_voting() {
-        // With DecisionConfig::testing(TEN), a decision claimed in period 1 (period_index=1)
+        // With DecisionConfig::Blocks(TEN), a decision claimed in period 1 (period_index=1)
         // should transition to Voting when current_period > 1.
-        let config = DecisionConfig::testing(TEN);
+        let config = DecisionConfig::Blocks(TEN);
 
         // Block 9 → period 1; current_period(1) > period_index(1) is false
         let period_at_9 = get_current_period(0, Some(9), 0, &config).unwrap();
@@ -574,9 +594,9 @@ mod tests {
 
     #[test]
     fn test_voting_to_resolved() {
-        // With DecisionConfig::testing(TEN), a decision with period_index=1 has voting_period=2.
+        // With DecisionConfig::Blocks(TEN), a decision with period_index=1 has voting_period=2.
         // It should resolve when current_period > 2.
-        let config = DecisionConfig::testing(TEN);
+        let config = DecisionConfig::Blocks(TEN);
 
         // Block 19 → period 2; current_period(2) > voting_period(2) is false
         let period_at_19 = get_current_period(0, Some(19), 0, &config).unwrap();
@@ -593,7 +613,7 @@ mod tests {
     fn test_catch_up_scenario() {
         // If current_period jumps from 1 to 5, decisions from periods 1-3 should all
         // be eligible for resolution (their voting_periods are 2-4, all < 5).
-        let config = DecisionConfig::testing(TEN);
+        let config = DecisionConfig::Blocks(TEN);
 
         let period_at_40 = get_current_period(0, Some(40), 0, &config).unwrap();
         assert_eq!(period_at_40, 5);
@@ -610,9 +630,9 @@ mod tests {
 
     #[test]
     fn test_full_lifecycle_blocks_mode() {
-        // Manual trace with DecisionConfig::testing(TEN):
+        // Manual trace with DecisionConfig::Blocks(TEN):
         // A decision claimed at block 5 (period_index=1) should:
-        let config = DecisionConfig::testing(TEN);
+        let config = DecisionConfig::Blocks(TEN);
 
         // Stay Claimed through block 9 (current_period=1, 1 > 1 is false)
         for h in 5..=9 {
@@ -671,9 +691,64 @@ mod tests {
 
     #[test]
     fn catch_up_closes_reveal() {
-        let config = DecisionConfig::testing(TEN);
+        let config = DecisionConfig::Blocks(TEN);
         let cp = get_current_period(0, Some(40), 0, &config).unwrap();
         assert!(cp > 2);
         assert!(reveal_window_closed(2, 0, Some(40), 0, &config));
+    }
+
+    fn signet() -> DecisionConfig {
+        DecisionConfig::for_network(crate::types::Network::Signet, None)
+            .unwrap()
+    }
+
+    /// Signet periods are days cut at 01:00 UTC, and the day of genesis is
+    /// period 1
+    #[test]
+    fn signet_day_boundaries() {
+        let config = signet();
+        let genesis_ts = OCT_29_2026 + 12 * 3600;
+        let first_end = OCT_29_2026 + 25 * 3600;
+
+        assert_eq!(
+            calculate_period_boundaries(1, &config, genesis_ts),
+            (OCT_29_2026 + 3600, first_end)
+        );
+        assert_eq!(
+            calculate_period_boundaries(2, &config, genesis_ts),
+            (first_end, first_end + 86_400)
+        );
+        let period = |timestamp| {
+            get_current_period(timestamp, None, genesis_ts, &config).unwrap()
+        };
+        assert_eq!(period(genesis_ts), 1);
+        assert_eq!(period(first_end - 1), 1);
+        assert_eq!(period(first_end), 2);
+        assert_eq!(period(first_end + 30 * 86_400), 32);
+    }
+
+    /// On signet the reveal window closes a thirteenth of a day after the
+    /// period ends
+    #[test]
+    fn signet_reveal_closes() {
+        let config = signet();
+        let genesis_ts = OCT_29_2026 + 12 * 3600;
+        let (_, end) = calculate_period_boundaries(2, &config, genesis_ts);
+        let window = 86_400 / 13;
+
+        assert!(!reveal_window_closed(
+            2,
+            end + window - 1,
+            None,
+            genesis_ts,
+            &config
+        ));
+        assert!(reveal_window_closed(
+            2,
+            end + window,
+            None,
+            genesis_ts,
+            &config
+        ));
     }
 }

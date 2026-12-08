@@ -52,14 +52,6 @@ pub fn reprice_interval(blocks_per_period: u32) -> u32 {
     (blocks_per_period / MID_PERIOD_REPRICES).max(1)
 }
 
-pub fn blocks_per_period(is_blocks: bool, quantity: u32) -> u32 {
-    if is_blocks {
-        quantity
-    } else {
-        ((quantity as u64) / SECONDS_PER_BLOCK) as u32
-    }
-}
-
 /// Map a decision_index to its fixed tier (0..=4). Returns
 /// `IndexOutOfRange` if the index falls outside the period's slot space.
 pub fn tier_for_index(decision_index: u32) -> Result<usize, ListingFeeError> {
@@ -326,21 +318,16 @@ mod tests {
 
     #[test]
     fn interval_signet() {
-        let bp = blocks_per_period(false, 86_400);
-        assert_eq!(bp, 144);
-        assert_eq!(reprice_interval(bp), 28);
+        assert_eq!(reprice_interval(144), 28);
     }
 
     #[test]
     fn interval_production() {
-        let bp = blocks_per_period(false, (3600 * 24 * 91) as u32);
-        assert_eq!(bp, 13_104);
-        assert_eq!(reprice_interval(bp), 2_620);
+        assert_eq!(reprice_interval(13_104), 2_620);
     }
 
     #[test]
     fn interval_blocks_mode() {
-        assert_eq!(reprice_interval(blocks_per_period(true, 144)), 28);
-        assert_eq!(reprice_interval(blocks_per_period(true, 4)), 1);
+        assert_eq!(reprice_interval(4), 1);
     }
 }

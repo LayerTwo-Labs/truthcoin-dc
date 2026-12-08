@@ -1656,7 +1656,7 @@ mod tests {
         opts.map_size(64 * 1024 * 1024)
             .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }?;
-        let state = State::new(&env, None, true)?;
+        let state = State::new(&env, Default::default(), true)?;
         let mut rwtxn = env.write_txn()?;
 
         // Leaves of the two treasury outputs that settlement spends

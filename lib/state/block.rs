@@ -1363,7 +1363,7 @@ mod test {
         };
 
         let (_temp_dir, env) = temp_env("genesis_credits_whitelist")?;
-        let state = State::new(&env, None, false)?;
+        let state = State::new(&env, Default::default(), false)?;
         let archive = crate::archive::Archive::new(&env)?;
         let batch = BatchVerificationContext::new(&mut rand::rng());
         let mut rwtxn = env.write_txn()?;
@@ -2071,7 +2071,7 @@ mod test {
         )?;
         let mut txn = env.write_txn()?;
         let timestamp =
-            1000 + u64::from(state.decisions().get_config().quantity);
+            1000 + u64::from(state.decisions().get_config().length());
         state.genesis_timestamp.put(&mut txn, &(), &1000)?;
         state.mainchain_timestamp.put(&mut txn, &(), &timestamp)?;
         state.height.put(&mut txn, &(), &10)?;

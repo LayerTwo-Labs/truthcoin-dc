@@ -1337,7 +1337,7 @@ mod tests {
                 (Ipv4Addr::LOCALHOST, 4000).into(),
             ),
             mempool: MemPool::new(&env)?,
-            state: State::new(&env, None, true)?,
+            state: State::new(&env, Default::default(), true)?,
             env,
         });
         let mut task_state = TaskState::default();

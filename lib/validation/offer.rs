@@ -200,7 +200,7 @@ mod tests {
         let mut opts = heed::EnvOpenOptions::new();
         opts.map_size(64 * 1024 * 1024).max_dbs(State::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
-        let state = State::new(&env, None, true).unwrap();
+        let state = State::new(&env, Default::default(), true).unwrap();
         let key = SigningKey::new(&mut rand::rng());
         let seller = get_address(&(&key).into());
         let buyer = Address([2; 20]);

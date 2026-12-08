@@ -291,7 +291,10 @@ where
         };
         let state = State::new(
             &env,
-            decision_config_testing,
+            state::decisions::DecisionConfig::for_network(
+                network,
+                decision_config_testing,
+            )?,
             genesis_reputation_to_miner,
         )?;
         let archive = Archive::new(&env)?;
