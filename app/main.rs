@@ -235,6 +235,7 @@ fn main() -> anyhow::Result<()> {
 
     let app_config = app::Config {
         add_peers: config.add_peers,
+        channel_watch_fee_rate: config.channel_watch_fee_rate,
         datadir: config.datadir,
         decision_config_testing: config.decision_config_testing,
         genesis_reputation_to_miner: config.genesis_reputation_to_miner,

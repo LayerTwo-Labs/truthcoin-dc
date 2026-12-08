@@ -7,13 +7,18 @@ use std::{
 };
 
 use clap::{Arg, Parser};
-use truthcoin_dc::types::{Network, THIS_SIDECHAIN};
+use truthcoin_dc::{
+    types::{Network, THIS_SIDECHAIN},
+    validation::MIN_FEERATE_SATS_PER_BYTE,
+};
 
 use crate::util::saturating_pred_level;
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub add_peers: HashSet<truthcoin_dc::types::net::PeerAddress>,
+    /// Fee rate, in sat/byte, of the transactions the channel watcher sends
+    pub channel_watch_fee_rate: u64,
     pub datadir: PathBuf,
     /// Blocks per voting period, for a test network
     pub decision_config_testing: Option<u32>,
@@ -44,6 +49,7 @@ impl Config {
     pub fn log_all_fields(&self, msg: &str) {
         let Self {
             add_peers,
+            channel_watch_fee_rate,
             datadir,
             decision_config_testing,
             genesis_reputation_to_miner,
@@ -72,6 +78,7 @@ impl Config {
         });
         tracing::info!(
             %add_peers,
+            %channel_watch_fee_rate,
             datadir = %datadir.display(),
             ?decision_config_testing,
             %genesis_reputation_to_miner,
@@ -199,6 +206,12 @@ pub(super) struct Cli {
     /// seed peers.
     #[arg(long = "add-peer")]
     add_peers: Vec<truthcoin_dc::types::net::PeerAddress>,
+    /// Fee rate, in sat/byte, of the transactions the wallet sends by
+    /// itself to answer a post in one of its channels. An answer cannot be
+    /// replaced once sent, so set this high enough to be mined within the
+    /// shortest window of the wallet's channels.
+    #[arg(default_value_t = MIN_FEERATE_SATS_PER_BYTE, long)]
+    channel_watch_fee_rate: u64,
     /// Data directory for storing blockchain data.
     /// Wallet data is stored here by default.
     #[command(flatten)]
@@ -306,6 +319,7 @@ impl Cli {
         }
         Ok(Config {
             add_peers: HashSet::from_iter(self.add_peers),
+            channel_watch_fee_rate: self.channel_watch_fee_rate,
             datadir,
             decision_config_testing: self.decision_config_testing,
             genesis_reputation_to_miner: self.genesis_reputation_to_miner,

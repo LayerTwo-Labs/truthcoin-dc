@@ -22,8 +22,9 @@ use truthcoin_dc::{
     node::{self, FatalErrorTx, Node},
     state,
     types::{
-        self, Address, Authorized, Coinbase, FilledTransaction, InPoint,
-        NonZeroBitcoinBlockHash, OutPoint, Output, Transaction,
+        self, Address, Authorized, BlockHash, Coinbase, FilledTransaction,
+        InPoint, NonZeroBitcoinBlockHash, OutPoint, Output, Transaction,
+        channel::{ChannelId, ChannelRecord},
         proto::mainchain::{
             self,
             generated::{
@@ -34,7 +35,10 @@ use truthcoin_dc::{
             },
         },
     },
-    wallet::{self, SpendOptions, Wallet},
+    wallet::{
+        self, SpendOptions, Wallet,
+        channels::{ChannelTx, channel_answer},
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -200,6 +204,128 @@ fn update(
     Ok(())
 }
 
+/// Answer what the tip shows for each channel the wallet keeps a record of:
+/// punish a guilty party, replace the other party's post with a state both
+/// signed, and pay out a post of the wallet once it is buried past its window
+fn watch_channels(
+    node: &Node<MainchainTransport>,
+    wallet: &Wallet,
+    spend_zero_conf_change: bool,
+    fee_rate: u64,
+) -> Result<(), Error> {
+    let options = spend_options(node, spend_zero_conf_change)?;
+    for (channel_id, address, record) in wallet.channel_records()? {
+        if let Err(err) = answer_channel(
+            node, wallet, options, fee_rate, channel_id, address, &record,
+        ) {
+            let err = anyhow::Error::from(err);
+            tracing::warn!(
+                "Channel {channel_id}: failed to answer for {address}: {err:#}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn answer_channel(
+    node: &Node<MainchainTransport>,
+    wallet: &Wallet,
+    options: SpendOptions,
+    fee_rate: u64,
+    channel_id: ChannelId,
+    address: Address,
+    record: &ChannelRecord,
+) -> Result<(), Error> {
+    let height = options.spend_height;
+    let channel = node.try_get_channel(&channel_id)?;
+    let first_gone = channel.is_none() && record.gone_height.is_none();
+    if first_gone {
+        tracing::info!("Channel {channel_id}: not on chain, for {address}");
+    }
+    if first_gone
+        || record.gone_expired(height)
+        || (channel.is_some() && record.gone_height.is_some())
+    {
+        wallet.note_channel_presence(
+            channel_id,
+            address,
+            channel.is_some(),
+            height,
+        )?;
+    }
+    let Some(channel) = channel else {
+        return Ok(());
+    };
+    if node.has_pending_channel_tx(&channel_id)? {
+        return Ok(());
+    }
+    let Some(party) = channel.party(address) else {
+        return Ok(());
+    };
+    let Some(response) =
+        channel_answer(&channel, channel_id, party, record, height)
+    else {
+        if let Some(pending) = &channel.pending
+            && pending.poster != party
+            && pending.height.checked_add(1) == Some(height)
+        {
+            tracing::info!(
+                "Channel {channel_id}: the other party posted state {}, which \
+                 pays out from block {} unless {address} closes the channel",
+                pending.number,
+                pending.height.saturating_add(channel.window),
+            );
+        }
+        return Ok(());
+    };
+    let built = wallet.answer_channel(
+        options, &channel, channel_id, address, response, fee_rate,
+    )?;
+    send_channel_tx(node, wallet, built, channel_id, address)?;
+    tracing::info!("Channel {channel_id}: answered for {address}");
+    update_wallet(node, wallet)
+}
+
+/// Run the channel watcher if the tip changed since it last ran
+fn watch_new_tip(
+    node: &Node<MainchainTransport>,
+    wallet: &Wallet,
+    spend_zero_conf_change: bool,
+    fee_rate: u64,
+    watched_tip: &mut Option<BlockHash>,
+) {
+    let watched = node.try_get_tip().map_err(Error::from).and_then(|tip| {
+        if tip == *watched_tip {
+            return Ok(());
+        }
+        *watched_tip = tip;
+        watch_channels(node, wallet, spend_zero_conf_change, fee_rate)
+    });
+    if let Err(err) = watched {
+        let err = anyhow::Error::from(err);
+        tracing::warn!("Failed to watch channels: {err:#}");
+    }
+}
+
+/// Sign and submit a close this wallet built. A post that the node refuses
+/// never left it, so the wallet forgets that its party posted.
+fn send_channel_tx(
+    node: &Node<MainchainTransport>,
+    wallet: &Wallet,
+    built: ChannelTx,
+    channel_id: ChannelId,
+    closer: Address,
+) -> Result<(), Error> {
+    let sent = wallet
+        .authorize(rand::rng(), built.transaction)
+        .map_err(Error::from)
+        .and_then(|tx| Ok(node.submit_transaction(tx)?));
+    if sent.is_err() && built.posts {
+        wallet.clear_channel_posted(channel_id, closer)?;
+    }
+    sent
+}
+
 /// The options that pick the coins for a new transaction
 fn spend_options(
     node: &Node<MainchainTransport>,
@@ -268,6 +394,8 @@ pub struct BlockTemplate {
 #[derive(Debug)]
 pub struct Config {
     pub add_peers: HashSet<truthcoin_dc::types::net::PeerAddress>,
+    /// Fee rate, in sat/byte, of the transactions the channel watcher sends
+    pub channel_watch_fee_rate: u64,
     pub datadir: PathBuf,
     /// Blocks per voting period, for a test network
     pub decision_config_testing: Option<u32>,
@@ -313,11 +441,20 @@ impl App {
         unconfirmed_utxos: Arc<RwLock<HashMap<OutPoint, Output>>>,
         wallet: Wallet,
         spend_zero_conf_change: bool,
+        channel_watch_fee_rate: u64,
     ) -> Result<(), Error> {
         // The mempool signal matters as much as the tip: a payment that a peer
         // sends appears without a block, and a coin that a transaction spends
         // leaves the spendable set the moment the mempool takes it.
         let mut changes = node.watch();
+        let mut watched_tip = None;
+        watch_new_tip(
+            &node,
+            &wallet,
+            spend_zero_conf_change,
+            channel_watch_fee_rate,
+            &mut watched_tip,
+        );
         while let Some(()) = changes.next().await {
             let update_result = update(
                 &node,
@@ -330,6 +467,13 @@ impl App {
                 let err = anyhow::Error::from(err);
                 tracing::warn!("Failed to update wallet: {err:#}");
             }
+            watch_new_tip(
+                &node,
+                &wallet,
+                spend_zero_conf_change,
+                channel_watch_fee_rate,
+                &mut watched_tip,
+            );
         }
         Ok(())
     }
@@ -340,6 +484,7 @@ impl App {
         unconfirmed_utxos: Arc<RwLock<HashMap<OutPoint, Output>>>,
         wallet: Wallet,
         spend_zero_conf_change: bool,
+        channel_watch_fee_rate: u64,
         fatal_error_tx: FatalErrorTx,
     ) -> JoinHandle<()> {
         spawn(node::supervise(
@@ -350,6 +495,7 @@ impl App {
                 unconfirmed_utxos,
                 wallet,
                 spend_zero_conf_change,
+                channel_watch_fee_rate,
             ),
             fatal_error_tx,
         ))
@@ -621,6 +767,7 @@ impl App {
             unconfirmed_utxos.clone(),
             wallet.clone(),
             spend_zero_conf_change,
+            config.channel_watch_fee_rate,
             fatal_error_tx,
         );
         drop(rt_guard);
