@@ -107,6 +107,7 @@ pub(super) fn configure_market_builder(
     mut builder: crate::state::MarketBuilder,
     description: &str,
     trading_fee: Option<f64>,
+    step_fee_sats: Option<u64>,
 ) -> crate::state::MarketBuilder {
     if !description.is_empty() {
         builder = builder.with_description(description.to_string());
@@ -114,6 +115,10 @@ pub(super) fn configure_market_builder(
 
     if let Some(fee) = trading_fee {
         builder = builder.with_fee(fee);
+    }
+
+    if let Some(step_fee_sats) = step_fee_sats {
+        builder = builder.with_step_fee(step_fee_sats);
     }
 
     builder
@@ -291,8 +296,12 @@ pub(super) fn apply_market_creation(
 
     let mut builder =
         MarketBuilder::new(view.title.to_string(), creator_address);
-    builder =
-        configure_market_builder(builder, view.description, view.trading_fee);
+    builder = configure_market_builder(
+        builder,
+        view.description,
+        view.trading_fee,
+        view.step_fee_sats,
+    );
 
     let computed_tags = compute_market_tags(&decisions);
     builder = builder.with_tags(computed_tags);

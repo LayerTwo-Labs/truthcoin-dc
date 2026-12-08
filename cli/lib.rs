@@ -487,6 +487,10 @@ pub enum Command {
         beta: Option<f64>,
         #[arg(long, default_value = "0.005")]
         trading_fee: f64,
+        /// Sats paid to the market for each share send and each step of a
+        /// channel. Defaults to the protocol's step fee.
+        #[arg(long)]
+        step_fee_sats: Option<u64>,
         #[arg(long)]
         initial_liquidity: Option<u64>,
         #[arg(long)]
@@ -1164,6 +1168,7 @@ where
             dimensions_json,
             beta,
             trading_fee,
+            step_fee_sats,
             initial_liquidity,
             tx_pow_hash_selector,
             tx_pow_ordering,
@@ -1184,6 +1189,7 @@ where
                 dimensions,
                 beta,
                 trading_fee: Some(trading_fee),
+                step_fee_sats,
                 initial_liquidity,
                 tx_pow_hash_selector,
                 tx_pow_ordering,

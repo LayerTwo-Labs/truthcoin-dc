@@ -394,6 +394,9 @@ pub struct MarketData {
     pub total_volume_sats: u64,
     /// Fractional trading fee applied to buys and sells.
     pub trading_fee_rate: f64,
+    /// Sats paid to the market for each `SendShares` and each step of a
+    /// channel.
+    pub step_fee_sats: u64,
     pub resolution: Option<MarketResolution>,
     pub tx_pow_hash_selector: u8,
     pub tx_pow_ordering: u8,
@@ -502,6 +505,9 @@ pub struct MarketCreateRequest {
     pub dimensions: Vec<DimensionInput>,
     pub beta: Option<f64>,
     pub trading_fee: Option<f64>,
+    /// Sats paid to the market for each `SendShares` and each step of a
+    /// channel. Defaults to the protocol's step fee.
+    pub step_fee_sats: Option<u64>,
     pub initial_liquidity: Option<u64>,
     pub tx_pow_hash_selector: Option<u8>,
     pub tx_pow_ordering: Option<u8>,

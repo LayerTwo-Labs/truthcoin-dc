@@ -3614,6 +3614,7 @@ mod test {
                         dimension_specs: dimension_specs.clone(),
                         new_claims: Vec::new(),
                         trading_fee: None,
+                        step_fee_sats: None,
                         tx_pow_hash_selector: None,
                         tx_pow_ordering: None,
                         tx_pow_difficulty: None,

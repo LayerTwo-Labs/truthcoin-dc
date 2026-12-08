@@ -14,6 +14,12 @@ pub const DEFAULT_MARKET_BETA: f64 = 7.0;
 /// Default trading fee (0.5%)
 pub const DEFAULT_TRADING_FEE: f64 = 0.005;
 
+/// A market's step fee when its creator names none
+pub const DEFAULT_STEP_FEE_SATS: u64 = 10;
+
+/// The least step fee a market creator may set
+pub const MIN_STEP_FEE_SATS: u64 = 1;
+
 #[derive(Debug, ThisError, Clone)]
 pub enum MarketError {
     #[error("Invalid market dimensions")]

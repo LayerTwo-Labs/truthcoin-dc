@@ -232,6 +232,7 @@ pub struct CreateMarketInput {
     /// Mutually exclusive with initial_liquidity - specify one or the other.
     pub beta: Option<f64>,
     pub trading_fee: Option<f64>,
+    pub step_fee_sats: Option<u64>,
     /// Initial liquidity in satoshis to fund the market (recommended).
     /// Beta is derived: β = liquidity / ln(num_outcomes)
     /// Mutually exclusive with beta - specify one or the other.

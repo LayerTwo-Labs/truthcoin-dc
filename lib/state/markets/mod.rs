@@ -19,7 +19,8 @@ pub use payouts::{
     generate_market_author_fee_address, generate_market_treasury_address,
 };
 pub use types::{
-    DEFAULT_MARKET_BETA, DEFAULT_TRADING_FEE, DimensionSpec, FeePayoutRecord,
-    FeeRole, MarketError, MarketId, MarketPayoutSummary, MarketState,
-    ShareAccount, SharePayoutRecord, parse_dimensions,
+    DEFAULT_MARKET_BETA, DEFAULT_STEP_FEE_SATS, DEFAULT_TRADING_FEE,
+    DimensionSpec, FeePayoutRecord, FeeRole, MIN_STEP_FEE_SATS, MarketError,
+    MarketId, MarketPayoutSummary, MarketState, ShareAccount,
+    SharePayoutRecord, parse_dimensions,
 };

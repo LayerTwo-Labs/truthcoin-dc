@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::state::Error;
 use crate::state::decisions::{DecisionId, DecisionType};
-use crate::state::markets::{DimensionSpec, MarketState};
+use crate::state::markets::{DimensionSpec, MIN_STEP_FEE_SATS, MarketState};
 use crate::types::{Address, DecisionClaimEntry, FilledTransaction};
 use sneed::RoTxn;
 
@@ -207,6 +207,17 @@ impl MarketValidator {
             return Err(Error::InvalidTransaction {
                 reason: format!(
                     "Trading fee must be between 0.0 and 1.0, got {fee}"
+                ),
+            });
+        }
+
+        if let Some(step_fee_sats) = view.step_fee_sats
+            && step_fee_sats < MIN_STEP_FEE_SATS
+        {
+            return Err(Error::InvalidTransaction {
+                reason: format!(
+                    "Step fee must be at least {MIN_STEP_FEE_SATS} sats, got \
+                     {step_fee_sats}"
                 ),
             });
         }
@@ -733,6 +744,7 @@ mod tests {
                     dimension_specs,
                     new_claims: Vec::new(),
                     trading_fee: None,
+                    step_fee_sats: None,
                     tx_pow_hash_selector: None,
                     tx_pow_ordering: None,
                     tx_pow_difficulty: None,
@@ -837,6 +849,7 @@ mod tests {
                     dimension_specs,
                     new_claims: vec![],
                     trading_fee: None,
+                    step_fee_sats: None,
                     tx_pow_hash_selector: None,
                     tx_pow_ordering: None,
                     tx_pow_difficulty: None,
@@ -907,6 +920,60 @@ mod tests {
             .is_err()
         );
     }
+
+    /// A market creation naming a step fee below the minimum is rejected
+    #[test]
+    fn step_fee_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.map_size(64 * 1024 * 1024)
+            .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
+        let env = unsafe { sneed::Env::open(&opts, dir.path()) }.unwrap();
+        let state = State::new(&env, None, true).unwrap();
+
+        let maker = Address([7; 20]);
+        let decision_id = DecisionId::new(false, 1, 0).unwrap();
+        let mut rwtxn = env.write_txn().unwrap();
+        state
+            .decisions()
+            .claim_decision(
+                &mut rwtxn,
+                decision_id,
+                Decision::new(
+                    maker.0,
+                    DecisionType::Binary,
+                    "decision".into(),
+                    String::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap(),
+                Txid(Hash::from([2; 32])),
+                None,
+            )
+            .unwrap();
+        rwtxn.commit().unwrap();
+        let rotxn = env.read_txn().unwrap();
+
+        let specs = vec![DimensionSpec::Single(decision_id)];
+        let treasury = generate_market_treasury_address(&compute_market_id(
+            "title", "", &maker, &specs,
+        ));
+        let mut tx = create_market_tx(maker, specs, treasury);
+        let mut created = |step_fee| {
+            let Some(TransactionData::CreateMarket { step_fee_sats, .. }) =
+                &mut tx.transaction.data
+            else {
+                unreachable!()
+            };
+            *step_fee_sats = Some(step_fee);
+            MarketValidator::validate_market_creation(&state, &rotxn, &tx, None)
+        };
+        created(MIN_STEP_FEE_SATS).unwrap();
+        assert!(created(MIN_STEP_FEE_SATS - 1).is_err());
+    }
+
     fn check_market_fee(decision_type: DecisionType, new_claim: bool) {
         use crate::types::{ClaimDecisionPayload, DecisionClaimEntry};
 
