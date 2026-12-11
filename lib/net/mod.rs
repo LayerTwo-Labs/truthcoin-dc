@@ -192,7 +192,11 @@ const SIGNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
         host: url::Host::Domain("truthcoin.bip300.xyz"),
         port: DEFAULT_PORT,
     };
-    &[SIGNET_MINING_SERVER, BIP300_XYZ]
+    const ECASH_EU_COM: PeerAddress<&'static str> = PeerAddress {
+        host: url::Host::Domain("signet.ecash.eu.com"),
+        port: DEFAULT_PORT,
+    };
+    &[SIGNET_MINING_SERVER, BIP300_XYZ, ECASH_EU_COM]
 };
 
 const FORKNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
@@ -1342,6 +1346,15 @@ mod test {
             seed_peer_addrs(network).len() as u64
         );
         Ok(())
+    }
+
+    #[test]
+    fn signet_seeds_include_ecash_eu_com() {
+        let expected = PeerAddress {
+            host: url::Host::Domain("signet.ecash.eu.com"),
+            port: super::DEFAULT_PORT,
+        };
+        assert!(seed_peer_addrs(Network::Signet).contains(&expected));
     }
 
     /// A seed names a host and a port, and the resolver keeps both.
