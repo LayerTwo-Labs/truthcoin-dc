@@ -301,6 +301,7 @@ jobs:
       # Consensus math must give the same bits on each release target.
       - name: Test golden values on the release target
         run: |
+          sudo apt-get update
           sudo apt-get install --no-install-recommends wine wine64
           cargo test --target '${{ matrix.name }}' -p truthcoin_dc --lib golden_tests
         if: ${{ matrix.name == 'x86_64-pc-windows-gnu' }}
