@@ -364,6 +364,118 @@ jobs:
             target/${{ matrix.name }}/release/${{ env.TRUTHCOIN_CLI_FILENAME }}
             target/${{ matrix.name }}/release/${{ env.TRUTHCOIN_ZIP_FILENAME }}
 
+      # Input for the releases.ecash.com publisher: plain binary names plus a
+      # VERSION file. Named publish-truthcoin-* so it can't match the artifact
+      # above (truthcoin-<version>-<target>).
+      - name: 'Stage binaries for releases.ecash.com'
+        run: |
+          mkdir -p publish
+          cp "target/${{ matrix.name }}/release/truthcoin_dc_app${{ matrix.binary-suffix }}" \
+            "publish/truthcoin${{ matrix.binary-suffix }}"
+          cp "target/${{ matrix.name }}/release/truthcoin_dc_app_cli${{ matrix.binary-suffix }}" \
+            "publish/truthcoin-cli${{ matrix.binary-suffix }}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            printf '%s\n' "$TRUTHCOIN_APP_VERSION" > publish/VERSION
+          else
+            printf '%s-nightly.%s\n' "$TRUTHCOIN_APP_VERSION" "${GITHUB_SHA:0:12}" > publish/VERSION
+          fi
+
+      - name: 'Upload Artifacts (releases.ecash.com)'
+        uses: actions/upload-artifact@v7
+        with:
+          name: publish-truthcoin-${{ matrix.name }}
+          if-no-files-found: error
+          path: publish
+
+  # Signed, immutable builds on releases.ecash.com. Pin the publisher to a
+  # commit SHA and bump it through a reviewed PR: the pinned revision decides
+  # what gets signed under this repository's identity. Needs a `releases`
+  # environment (deployment branches: master, tags: v*) holding the R2_*
+  # secrets.
+  publish-releases-ecash-com:
+    name: Publish to releases.ecash.com
+    needs: [test-build-release]
+    if: >-
+      github.repository_owner == 'LayerTwo-Labs' &&
+      github.ref_type == 'branch' && github.ref_name == 'master' &&
+      contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ecash-com/releases/.github/workflows/publish.yml@a00ddba7a20020ef0a80219c9f63c6b1a8ddfd74
+    with:
+      project: L2-S13-Truthcoin
+      channel: nightly
+      zip-naming: versioned
+      artifact-pattern: publish-truthcoin-*
+      targets: |
+        x86_64-unknown-linux-gnu
+        x86_64-apple-darwin
+        aarch64-apple-darwin
+        x86_64-pc-windows-gnu
+    # By name, not `inherit`: the values live in the `releases` environment,
+    # which the publisher attaches to its own job, and it only resolves
+    # secrets the caller passes.
+    secrets:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+
+  # Release directory and channel for a tag: the tag without its `v`, and
+  # `rc` for pre-releases (v1.0.0-rc.1) so they never move stable/latest.
+  # test-build-release has already checked the tag against Cargo.toml.
+  tagged-release-version:
+    name: Tagged release version
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+    steps:
+      - id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          case "$version" in
+            *-*) channel=rc ;;
+            *) channel=stable ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+  # Tagged releases go to the stable (or rc) channel, in a directory named
+  # after the version. The `releases` environment must also allow tag `v*`.
+  publish-releases-ecash-com-tagged:
+    name: Publish tagged release to releases.ecash.com
+    needs: [test-build-release, tagged-release-version]
+    if: >-
+      github.repository_owner == 'LayerTwo-Labs' && github.ref_type == 'tag' &&
+      github.event_name == 'push'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ecash-com/releases/.github/workflows/publish.yml@a00ddba7a20020ef0a80219c9f63c6b1a8ddfd74
+    with:
+      project: L2-S13-Truthcoin
+      channel: ${{ needs.tagged-release-version.outputs.channel }}
+      release-id: ${{ needs.tagged-release-version.outputs.version }}
+      zip-naming: versioned
+      artifact-pattern: publish-truthcoin-*
+      targets: |
+        x86_64-unknown-linux-gnu
+        x86_64-apple-darwin
+        aarch64-apple-darwin
+        x86_64-pc-windows-gnu
+    secrets:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+
   parse-semver:
     name: Parse version info
     runs-on: ubuntu-latest
@@ -395,6 +507,9 @@ jobs:
       - name: Download release binaries
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          # Not the publish-truthcoin-* artifacts for releases.ecash.com:
+          # their per-target files share names and would collide here.
+          pattern: truthcoin-*
           path: release-assets
           merge-multiple: true
 
