@@ -344,6 +344,7 @@ fn spend_options(
     Ok(SpendOptions {
         spend_height,
         main_height,
+        deposit_maturity: node.deposit_maturity(),
         spend_zero_conf_change,
     })
 }

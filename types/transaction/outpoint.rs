@@ -21,6 +21,10 @@ pub const COINBASE_MATURITY: u32 = 50;
 /// the deposit tx was included.
 pub const DEPOSIT_MATURITY: u32 = 50;
 
+/// `DEPOSIT_MATURITY` on signet, where coins have no value to protect from a
+/// mainchain reorg
+pub const SIGNET_DEPOSIT_MATURITY: u32 = 1;
+
 #[derive(
     BorshSerialize,
     BorshDeserialize,

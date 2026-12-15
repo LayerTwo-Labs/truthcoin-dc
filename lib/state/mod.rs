@@ -73,6 +73,7 @@ pub struct PrevalidatedBlock {
 #[derive(Clone)]
 pub struct State {
     genesis_reputation_to_miner: bool,
+    deposit_maturity: u32,
     /// Coin movements that no block body carries, keyed by the height of the
     /// block that applied them
     block_index_events:
@@ -289,6 +290,7 @@ impl State {
         rwtxn.commit().map_err(RwTxnError::from)?;
         Ok(Self {
             genesis_reputation_to_miner,
+            deposit_maturity: DEPOSIT_MATURITY,
             block_index_events,
             coinbase_height,
             deposit_blocks,
@@ -323,6 +325,17 @@ impl State {
             channels,
             channel_undo,
         })
+    }
+
+    pub fn with_deposit_maturity(self, deposit_maturity: u32) -> Self {
+        Self {
+            deposit_maturity,
+            ..self
+        }
+    }
+
+    pub fn deposit_maturity(&self) -> u32 {
+        self.deposit_maturity
     }
 
     pub fn reputation(&self) -> &reputation::ReputationDbs {
@@ -822,7 +835,7 @@ impl State {
                     self.deposit_mainchain_height.get(rotxn, txid)?;
                 if let Some(height_diff) =
                     main_height.checked_sub(deposit_height)
-                    && height_diff >= DEPOSIT_MATURITY
+                    && height_diff >= self.deposit_maturity
                 {
                     Ok(())
                 } else {
@@ -1671,6 +1684,44 @@ mod test {
                 .validate_filled_transaction(&rotxn, 0, &proven, &archive, None)
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// A deposit waits 1 mainchain block on signet, and 50 elsewhere
+    #[test]
+    fn deposit_maturity_per_network() -> anyhow::Result<()> {
+        use crate::types::Network;
+
+        let deposit = bitcoin::OutPoint {
+            txid: bitcoin::hashes::Hash::from_byte_array([1; 32]),
+            vout: 0,
+        };
+        for (network, maturity) in [
+            (Network::Signet, 1),
+            (Network::Forknet, 50),
+            (Network::Mainnet, 50),
+            (Network::Regtest, 50),
+        ] {
+            let (_temp_dir, env, state) = fresh_state("deposit-maturity")?;
+            let state = state.with_deposit_maturity(network.deposit_maturity());
+            let mut rwtxn = env.write_txn()?;
+            state.deposit_mainchain_height.put(
+                &mut rwtxn,
+                &deposit.txid,
+                &100,
+            )?;
+            rwtxn.commit()?;
+            let rotxn = env.read_txn()?;
+            let validate = |main_height| {
+                state.validate_tx_input_maturity(
+                    &rotxn,
+                    main_height,
+                    &OutPoint::Deposit(deposit),
+                )
+            };
+            anyhow::ensure!(validate(100 + maturity - 1).is_err());
+            validate(100 + maturity)?;
+        }
         Ok(())
     }
 
