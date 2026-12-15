@@ -251,6 +251,38 @@ pub struct CategoricalResult {
     pub tied: bool,
 }
 
+/// How one decision was settled
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecisionTrace {
+    /// Reputation-weighted mean of the votes on the 0 to 1 scale, before
+    /// it is caught to 0, 0.5 or 1
+    pub weighted_mean: f64,
+    /// Share of reputation that voted the outcome
+    pub certainty: f64,
+    /// Both sides voted and the reputation before the period sat between
+    /// them
+    pub deadlocked: bool,
+}
+
+/// How the reputation of one voter was made, in shares of all reputation
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoterTrace {
+    /// Score on the first principal component
+    pub first_score: f64,
+    /// Reputation from the scores alone
+    pub raw_reputation: f64,
+    /// Raw reputation blended with the reputation before the period
+    pub smooth_reputation: f64,
+}
+
+/// Values between the votes and the result. Display only.
+#[derive(Debug, Clone, Default)]
+pub struct ConsensusTrace {
+    /// Decisions that the principal component saw
+    pub decisions: HashMap<DecisionId, DecisionTrace>,
+    pub voters: BTreeMap<crate::types::Address, VoterTrace>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DetailedConsensusResult {
     pub outcomes: HashMap<DecisionId, Option<f64>>,
@@ -260,6 +292,7 @@ pub struct DetailedConsensusResult {
     /// Per-decision plurality result. See [`CategoricalResult::winning_option`]
     /// for the meaning of the inner `Option<u16>`.
     pub categorical_winners: HashMap<DecisionId, Option<u16>>,
+    pub trace: ConsensusTrace,
 }
 
 pub fn calculate_consensus(

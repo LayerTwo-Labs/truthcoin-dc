@@ -2148,7 +2148,8 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             Scenario, ScenarioVoter, simulate,
         };
         use truthcoin_dc_app_rpc_api::markets::{
-            ScoreChange, SimulatedDecision, VoteSimulateResponse,
+            ScoreChange, SimulatedDecision, SimulatedVoterTrace,
+            VoteSimulateResponse,
         };
 
         let old_scores: Vec<_> = request
@@ -2178,6 +2179,13 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
                     outcome: decision.outcome,
                     categorical_winner: decision.categorical_winner,
                     had_votes: decision.had_votes,
+                    weighted_mean: decision
+                        .trace
+                        .map(|trace| trace.weighted_mean),
+                    certainty: decision.trace.map(|trace| trace.certainty),
+                    deadlocked: decision
+                        .trace
+                        .is_some_and(|trace| trace.deadlocked),
                 })
                 .collect(),
             score_changes: old_scores
@@ -2190,6 +2198,17 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
                 .collect(),
             first_loading: simulation.first_loading,
             certainty: simulation.certainty,
+            voter_traces: simulation
+                .voter_traces
+                .into_iter()
+                .map(|trace| SimulatedVoterTrace {
+                    first_score: trace.first_score,
+                    raw_reputation: trace.raw_reputation,
+                    smooth_reputation: trace.smooth_reputation,
+                })
+                .collect(),
+            catch_tolerance:
+                truthcoin_dc::math::voting::constants::CONSENSUS_CATCH_TOLERANCE,
             algorithm_version: CONSENSUS_ALGORITHM_VERSION.to_string(),
         })
     }

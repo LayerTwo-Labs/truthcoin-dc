@@ -7,7 +7,9 @@ use super::{
     to_consensus_scale,
 };
 use crate::{
-    math::voting::constants::BITCOIN_HIVEMIND_NEUTRAL_VALUE,
+    math::voting::{
+        DecisionTrace, VoterTrace, constants::BITCOIN_HIVEMIND_NEUTRAL_VALUE,
+    },
     state::{
         Error,
         decisions::{Decision, DecisionId},
@@ -40,6 +42,8 @@ pub struct SimulatedDecision {
     pub outcome: f64,
     pub categorical_winner: Option<u16>,
     pub had_votes: bool,
+    /// None for a categorical decision and for a period without votes
+    pub trace: Option<DecisionTrace>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +53,8 @@ pub struct Simulation {
     pub reputations: Vec<Votecoin>,
     pub first_loading: Vec<f64>,
     pub certainty: f64,
+    /// One per voter. Empty when no reputation was scored.
+    pub voter_traces: Vec<VoterTrace>,
 }
 
 fn invalid(reason: impl Into<String>) -> Error {
@@ -158,6 +164,10 @@ pub fn simulate(scenario: &Scenario) -> Result<Simulation, Error> {
         )?
     };
 
+    let trace = math
+        .as_ref()
+        .map(|math| math.trace.clone())
+        .unwrap_or_default();
     let outcomes: HashMap<DecisionId, (Option<f64>, Option<Option<u16>>)> =
         outcomes
             .into_iter()
@@ -177,6 +187,7 @@ pub fn simulate(scenario: &Scenario) -> Result<Simulation, Error> {
                 ),
                 categorical_winner: winner.flatten(),
                 had_votes: outcome.is_some(),
+                trace: trace.decisions.get(decision_id).copied(),
             }
         })
         .collect();
@@ -192,11 +203,16 @@ pub fn simulate(scenario: &Scenario) -> Result<Simulation, Error> {
         .map(|i| post.get(&voter_address(i)).copied().unwrap_or_default())
         .collect();
 
+    let voter_traces = (0..voters.len())
+        .filter_map(|i| trace.voters.get(&voter_address(i)).copied())
+        .collect();
+
     Ok(Simulation {
         decisions: simulated,
         reputations,
         first_loading,
         certainty,
+        voter_traces,
     })
 }
 
@@ -223,6 +239,24 @@ mod tests {
             decisions: vec![DecisionType::Binary; votes[0].len()],
             votes: votes.iter().map(|row| row.to_vec()).collect(),
         })
+    }
+
+    #[test]
+    fn trace_shows_a_split_inside_the_unresolved_band() {
+        let sim =
+            binary(&[540_000, 460_000], &[&[YES, NO, YES], &[NO, YES, NO]])
+                .unwrap();
+        let trace = sim.decisions[0].trace.unwrap();
+        assert!((trace.weighted_mean - 0.54).abs() < 1e-9);
+        assert_eq!(sim.decisions[0].outcome, 0.5);
+        assert_eq!(sim.voter_traces.len(), 2);
+    }
+
+    #[test]
+    fn trace_is_empty_without_votes() {
+        let sim = binary(&[600_000, 400_000], &[&[None], &[None]]).unwrap();
+        assert_eq!(sim.decisions[0].trace, None);
+        assert!(sim.voter_traces.is_empty());
     }
 
     const YES: Option<f64> = Some(1.0);

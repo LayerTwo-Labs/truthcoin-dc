@@ -5,8 +5,8 @@ use super::constants::{
     round_outcome, round_reputation,
 };
 use super::{
-    DetailedConsensusResult, SparseVoteMatrix, VotingMathError,
-    VotingWeightVector,
+    ConsensusTrace, DecisionTrace, DetailedConsensusResult, SparseVoteMatrix,
+    VoterTrace, VotingMathError, VotingWeightVector,
 };
 use crate::math::safe_math::safe_cmp_f64;
 
@@ -220,6 +220,7 @@ fn weighted_prin_comp(
 
 struct RewardWeightsResult {
     pub first_loading: DVector<f64>,
+    pub first_score: DVector<f64>,
     pub new_rep: DVector<f64>,
     pub smooth_rep: DVector<f64>,
     pub deadlocked: Vec<bool>,
@@ -411,6 +412,7 @@ fn get_reward_weights(
 
     Ok(RewardWeightsResult {
         first_loading,
+        first_score,
         new_rep,
         smooth_rep,
         deadlocked,
@@ -492,6 +494,9 @@ struct FactoryResult {
     pub decisions: DVector<f64>,
     pub has_votes: Vec<bool>,
     pub certainty: f64,
+    pub certainty_by_decision: Vec<f64>,
+    /// Weighted mean of each column before it is caught
+    pub weighted_means: DVector<f64>,
     pub first_loading: DVector<f64>,
 }
 
@@ -566,6 +571,11 @@ fn factory(
 
     Ok(FactoryResult {
         first_loading: player_info.first_loading.clone(),
+        weighted_means: compute_weighted_column_means(
+            &filled,
+            &player_info.smooth_rep,
+        ),
+        certainty_by_decision: certainty,
         agents: player_info,
         decisions: decision_outcomes_final,
         has_votes,
@@ -1078,8 +1088,32 @@ pub fn run_consensus(
         }
     }
 
+    let mut trace = ConsensusTrace::default();
     let (smooth_rep, first_loading, certainty) = match result {
         Some(result) => {
+            for (svd_j, &j) in svd_columns.iter().enumerate() {
+                if categorical_results.contains_key(&j) {
+                    continue;
+                }
+                trace.decisions.insert(
+                    decisions[j],
+                    DecisionTrace {
+                        weighted_mean: result.weighted_means[svd_j],
+                        certainty: result.certainty_by_decision[svd_j],
+                        deadlocked: result.agents.deadlocked[svd_j],
+                    },
+                );
+            }
+            for (i, voter_id) in voters.iter().enumerate() {
+                trace.voters.insert(
+                    *voter_id,
+                    VoterTrace {
+                        first_score: result.agents.first_score[i],
+                        raw_reputation: result.agents.new_rep[i],
+                        smooth_reputation: result.agents.smooth_rep[i],
+                    },
+                );
+            }
             let references: Vec<Option<f64>> = svd_pinned
                 .iter()
                 .enumerate()
@@ -1191,6 +1225,7 @@ pub fn run_consensus(
         certainty,
         updated_reputations,
         categorical_winners,
+        trace,
     })
 }
 
