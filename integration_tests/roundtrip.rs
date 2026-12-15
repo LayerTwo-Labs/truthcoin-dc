@@ -32,7 +32,7 @@ use truthcoin_dc_app_rpc_api::{
         DecisionClaimRequest, DecisionContentInfo, DecisionFilter,
         DecisionState, DimensionInput, MarketBuyRequest, MarketCreateRequest,
         MarketSellRequest, MarketSendSharesRequest, MarketStatus,
-        MarketTradeRequest, VoteFilter,
+        MarketTradeRequest, SimulatedVoter, VoteFilter, VoteSimulateRequest,
     },
     node::{PrivateRpcClient as _, RpcClient as _},
     wallet::RpcClient as _,
@@ -540,6 +540,103 @@ impl TruthcoinNodes {
 // Increased 10x to match 10x increase in market liquidity (INITIAL_LIQUIDITY/BETA)
 const DEPOSIT_AMOUNT: bitcoin::Amount = bitcoin::Amount::from_sat(210_000_000);
 const DEPOSIT_FEE: bitcoin::Amount = bitcoin::Amount::from_sat(1_000_000);
+
+/// `vote_simulate` gives the consensus that the chain stored for a resolved
+/// period, from the voters, decisions and votes that the node reports
+async fn check_simulation_matches(
+    node: &PostSetup,
+    period_id: u32,
+) -> anyhow::Result<()> {
+    let period = node
+        .rpc_client
+        .vote_period(Some(period_id))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Period {period_id} not found"))?;
+    let consensus = period
+        .consensus
+        .ok_or_else(|| anyhow::anyhow!("Period {period_id} is unresolved"))?;
+
+    // Rows and columns in the order of the vote matrix of the chain
+    let mut voters: Vec<(Address, Votecoin, Votecoin)> = consensus
+        .score_changes
+        .iter()
+        .map(|(address, change)| {
+            Ok((address.parse()?, change.old_score, change.new_score))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    voters.sort();
+    let mut decisions: Vec<_> = period
+        .decisions
+        .into_iter()
+        .filter(|decision| decision.is_standard)
+        .collect();
+    decisions.sort_by(|a, b| a.decision_id_hex.cmp(&b.decision_id_hex));
+
+    let cast = node
+        .rpc_client
+        .vote_list(VoteFilter {
+            voter: None,
+            decision_id: None,
+            period_id: Some(period_id),
+        })
+        .await?;
+    let mut votes = vec![vec![None; decisions.len()]; voters.len()];
+    let mut heights = vec![None; voters.len()];
+    for vote in cast {
+        let voter: Address = vote.voter_address.parse()?;
+        let (Some(i), Some(j)) = (
+            voters.iter().position(|(address, _, _)| *address == voter),
+            decisions
+                .iter()
+                .position(|d| d.decision_id_hex == vote.decision_id),
+        ) else {
+            continue;
+        };
+        votes[i][j] = Some(vote.vote_value);
+        heights[i] = Some(vote.block_height);
+    }
+
+    let simulation = node
+        .rpc_client
+        .vote_simulate(VoteSimulateRequest {
+            voters: voters
+                .iter()
+                .zip(heights)
+                .map(|((_, old_score, _), reveal_height)| SimulatedVoter {
+                    reputation: *old_score,
+                    reveal_height,
+                })
+                .collect(),
+            decisions: decisions
+                .iter()
+                .map(|decision| decision.decision_type.clone())
+                .collect(),
+            votes,
+        })
+        .await?;
+
+    for (decision, simulated) in decisions.iter().zip(&simulation.decisions) {
+        let stored = consensus.outcomes.get(&decision.decision_id_hex);
+        anyhow::ensure!(
+            stored == Some(&simulated.outcome),
+            "Decision {}: stored {stored:?}, simulated {}",
+            decision.decision_id_hex,
+            simulated.outcome
+        );
+    }
+    for ((address, _, new_score), simulated) in
+        voters.iter().zip(&simulation.score_changes)
+    {
+        anyhow::ensure!(
+            *new_score == simulated.new_score,
+            "Voter {address}: stored {new_score}, simulated {}",
+            simulated.new_score
+        );
+    }
+    anyhow::ensure!(consensus.first_loading == simulation.first_loading);
+    anyhow::ensure!(consensus.certainty == simulation.certainty);
+    Ok(())
+}
 
 /// Sats in the listing fee pool of a decision period
 async fn listing_pool_sats(
@@ -3216,6 +3313,8 @@ async fn roundtrip_task_inner(
 
     anyhow::ensure!(period_status == "Resolved" || period_status == "resolved");
 
+    check_simulation_matches(&truthcoin_nodes.issuer, period_id).await?;
+
     let dissenter_addr = voter_addresses[expected::DISSENTER_INDEX];
     let dissenter_pre = pre_consensus_rep[&dissenter_addr];
     let dissenter_post = post_consensus_rep[&dissenter_addr];
@@ -5523,6 +5622,7 @@ async fn roundtrip_task_inner(
             .is_some_and(|info| info.consensus.is_some()),
         "voting period {test_period_id} has no consensus"
     );
+    check_simulation_matches(&truthcoin_nodes.issuer, test_period_id).await?;
 
     if let Some(info) = &period_info
         && let Some(consensus) = &info.consensus

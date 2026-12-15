@@ -73,6 +73,8 @@ use crate::{
     rpc_auth::{BearerAuthLayer, GuardLayer},
 };
 
+const CONSENSUS_ALGORITHM_VERSION: &str = "SVD-PCA-v1.0";
+
 fn custom_err_msg(err_msg: impl Into<String>) -> ErrorObject<'static> {
     ErrorObject::owned(-1, err_msg.into(), Option::<()>::None)
 }
@@ -2118,7 +2120,7 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
                 score_changes,
                 outliers: Vec::new(),
                 vote_matrix_dimensions: (active_voters.len(), decisions.len()),
-                algorithm_version: "SVD-PCA-v1.0".to_string(),
+                algorithm_version: CONSENSUS_ALGORITHM_VERSION.to_string(),
             })
         } else {
             None
@@ -2135,6 +2137,61 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             stats,
             consensus,
         }))
+    }
+
+    async fn vote_simulate(
+        &self,
+        request: truthcoin_dc_app_rpc_api::markets::VoteSimulateRequest,
+    ) -> RpcResult<truthcoin_dc_app_rpc_api::markets::VoteSimulateResponse>
+    {
+        use truthcoin_dc::state::voting::simulate::{
+            Scenario, ScenarioVoter, simulate,
+        };
+        use truthcoin_dc_app_rpc_api::markets::{
+            ScoreChange, SimulatedDecision, VoteSimulateResponse,
+        };
+
+        let old_scores: Vec<_> = request
+            .voters
+            .iter()
+            .map(|voter| voter.reputation)
+            .collect();
+        let scenario = Scenario {
+            voters: request
+                .voters
+                .into_iter()
+                .map(|voter| ScenarioVoter {
+                    reputation: voter.reputation,
+                    reveal_height: voter.reveal_height.unwrap_or(1),
+                })
+                .collect(),
+            decisions: request.decisions,
+            votes: request.votes,
+        };
+        let simulation = simulate(&scenario).map_err(custom_err)?;
+
+        Ok(VoteSimulateResponse {
+            decisions: simulation
+                .decisions
+                .into_iter()
+                .map(|decision| SimulatedDecision {
+                    outcome: decision.outcome,
+                    categorical_winner: decision.categorical_winner,
+                    had_votes: decision.had_votes,
+                })
+                .collect(),
+            score_changes: old_scores
+                .into_iter()
+                .zip(simulation.reputations)
+                .map(|(old_score, new_score)| ScoreChange {
+                    old_score,
+                    new_score,
+                })
+                .collect(),
+            first_loading: simulation.first_loading,
+            certainty: simulation.certainty,
+            algorithm_version: CONSENSUS_ALGORITHM_VERSION.to_string(),
+        })
     }
 
     async fn vote_voter(

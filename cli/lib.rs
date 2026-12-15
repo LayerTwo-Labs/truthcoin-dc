@@ -690,6 +690,9 @@ pub enum Command {
         #[arg(long)]
         period_id: Option<u32>,
     },
+    /// Resolve a made-up voting period from a JSON scenario file
+    #[command(name = "vote-simulate")]
+    VoteSimulate { path: PathBuf },
     /// Transfer votecoin
     #[command(name = "votecoin-transfer")]
     VotecoinTransfer {
@@ -1725,6 +1728,11 @@ where
         Command::VotePeriod { period_id } => {
             let period = rpc_client.vote_period(period_id).await?;
             json_response(&period)?
+        }
+        Command::VoteSimulate { path } => {
+            let request = serde_json::from_slice(&std::fs::read(path)?)?;
+            let simulation = rpc_client.vote_simulate(request).await?;
+            json_response(&simulation)?
         }
         Command::VotecoinTransfer {
             dest,

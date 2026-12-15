@@ -399,6 +399,7 @@ vote-submit --decision-id ID --vote-value N [--fee-rate N]
 vote-submit --votes "id1:val1,id2:val2" [--fee-rate N]   # Batch voting
 vote-list [--voter ADDR] [--decision-id ID] [--period-id N]
 vote-period [--period-id N]   # Omit for current period
+vote-simulate <scenario.json>  # Resolve a made-up period
 ```
 
 ### votecoin_*
