@@ -296,7 +296,8 @@ where
                 decision_config_testing,
             )?,
             genesis_reputation_to_miner,
-        )?;
+        )?
+        .with_deposit_maturity(network.deposit_maturity());
         let archive = Archive::new(&env)?;
         let mempool = MemPool::new(&env)?;
         let (mainchain_task_handle, mainchain_task_event_rx) =
@@ -636,6 +637,10 @@ where
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let tip = self.state.try_get_tip(&rotxn)?;
         Ok(tip)
+    }
+
+    pub fn deposit_maturity(&self) -> u32 {
+        self.state.deposit_maturity()
     }
 
     pub fn try_get_mainchain_tip_height(&self) -> Result<Option<u32>, Error> {

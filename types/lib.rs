@@ -629,6 +629,18 @@ pub enum Network {
     Signet,
 }
 
+impl Network {
+    /// Mainchain blocks on top of a deposit before it is spendable
+    pub const fn deposit_maturity(self) -> u32 {
+        match self {
+            Self::Signet => transaction::outpoint::SIGNET_DEPOSIT_MATURITY,
+            Self::Forknet | Self::Mainnet | Self::Regtest => {
+                transaction::outpoint::DEPOSIT_MATURITY
+            }
+        }
+    }
+}
+
 /// Semver-compatible version
 #[derive(
     BorshSerialize,

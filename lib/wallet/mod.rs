@@ -358,6 +358,8 @@ pub struct SpendOptions {
     pub spend_height: u32,
     /// Height of the mainchain tip
     pub main_height: u32,
+    /// Mainchain blocks on top of a deposit before it is spendable
+    pub deposit_maturity: u32,
     /// Lets the wallet pick its own unconfirmed change
     pub spend_zero_conf_change: bool,
 }

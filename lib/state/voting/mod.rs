@@ -6,10 +6,15 @@
 
 pub mod database;
 pub mod period_calculator;
+pub mod simulate;
 pub mod types;
 
 use crate::{
-    math::voting::constants::VOTECOIN_UNITS_PER_REPUTATION,
+    math::voting::{
+        DetailedConsensusResult, SparseVoteMatrix, VotingWeightVector,
+        calculate_consensus as math_calculate_consensus,
+        constants::VOTECOIN_UNITS_PER_REPUTATION,
+    },
     state::{Error, decisions::DecisionId},
     types::Votecoin,
 };
@@ -143,6 +148,145 @@ fn verify_reputation_conservation(
     Ok((pre_sum, post_sum, block_drift, anchor_drift))
 }
 
+/// A revealed vote as consensus reads it
+pub(in crate::state) struct RevealedVote {
+    pub voter: crate::types::Address,
+    pub decision_id: DecisionId,
+    pub value: f64,
+    pub height: u32,
+}
+
+/// What the votes of a period resolve to
+pub(in crate::state) struct ResolvedVotes {
+    /// Outcome and categorical winner of each decision that took votes
+    pub outcomes: Vec<(DecisionId, Option<f64>, Option<Option<u16>>)>,
+    /// The consensus over the standard decisions, when the period has any
+    pub math: Option<DetailedConsensusResult>,
+}
+
+/// Resolve the decisions of a period from its votes. Reads no database.
+pub(in crate::state) fn resolve_votes(
+    decision_ids: &[DecisionId],
+    reputations: &BTreeMap<crate::types::Address, f64>,
+    scaled_decisions: &HashSet<DecisionId>,
+    categorical_decisions: &HashMap<DecisionId, u16>,
+    votes: &[RevealedVote],
+) -> Result<ResolvedVotes, Error> {
+    let mut voters: Vec<_> = reputations.keys().copied().collect();
+    voters.sort();
+    let mut decisions: Vec<_> = decision_ids
+        .iter()
+        .copied()
+        .filter(|decision_id| decision_id.is_standard())
+        .collect();
+    decisions.sort();
+    let has_standard_decisions = !decisions.is_empty();
+
+    let mut reveal_heights = HashMap::new();
+    let mut vote_matrix = SparseVoteMatrix::new(voters, decisions);
+    let mut unguaranteed_votes: BTreeMap<
+        DecisionId,
+        BTreeMap<crate::types::Address, (f64, f64)>,
+    > = BTreeMap::new();
+
+    for vote in votes {
+        let Some(&weight) = reputations.get(&vote.voter) else {
+            continue;
+        };
+        if vote.decision_id.is_standard() {
+            reveal_heights.insert(vote.voter, vote.height);
+            vote_matrix
+                .set_vote(vote.voter, vote.decision_id, vote.value)
+                .map_err(|e| Error::InvalidTransaction {
+                    reason: format!("Failed to set vote in matrix: {e:?}"),
+                })?;
+        } else {
+            unguaranteed_votes
+                .entry(vote.decision_id)
+                .or_default()
+                .insert(vote.voter, (vote.value, weight));
+        }
+    }
+
+    let math_result = if has_standard_decisions {
+        let weight_vector =
+            VotingWeightVector::from_reputation_map(reputations);
+        Some(
+            math_calculate_consensus(
+                &vote_matrix,
+                &weight_vector,
+                scaled_decisions,
+                categorical_decisions,
+                &reveal_heights,
+            )
+            .map_err(|e| Error::InvalidTransaction {
+                reason: format!("Failed to calculate consensus: {e:?}"),
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let mut resolved: Vec<(DecisionId, Option<f64>, Option<Option<u16>>)> =
+        Vec::new();
+    if let Some(math_result) = &math_result {
+        resolved.extend(math_result.outcomes.iter().map(
+            |(decision_id, outcome_value)| {
+                (
+                    *decision_id,
+                    *outcome_value,
+                    math_result.categorical_winners.get(decision_id).copied(),
+                )
+            },
+        ));
+    }
+
+    for (decision_id, votes) in &unguaranteed_votes {
+        let votes: Vec<(f64, f64)> = votes.values().copied().collect();
+        let Some((outcome_value, winner)) =
+            crate::math::voting::oracle::resolve_unguaranteed(
+                &votes,
+                scaled_decisions.contains(decision_id),
+                categorical_decisions.get(decision_id).copied(),
+            )
+            .map_err(|e| Error::InvalidTransaction {
+                reason: format!(
+                    "Failed to resolve non-standard decision: {e:?}"
+                ),
+            })?
+        else {
+            continue;
+        };
+        resolved.push((
+            *decision_id,
+            Some(outcome_value),
+            categorical_decisions
+                .contains_key(decision_id)
+                .then_some(winner),
+        ));
+    }
+
+    Ok(ResolvedVotes {
+        outcomes: resolved,
+        math: math_result,
+    })
+}
+
+/// Pre sum, post sum, block drift and anchor drift of a reputation update
+type ReputationDrift = (f64, f64, f64, f64);
+
+/// Reputation after a consensus, with the sums and drifts it was checked at
+pub(in crate::state) fn reputation_after_consensus(
+    pre: &BTreeMap<crate::types::Address, Votecoin>,
+    updates: &BTreeMap<crate::types::Address, f64>,
+) -> Result<(BTreeMap<crate::types::Address, Votecoin>, ReputationDrift), Error>
+{
+    let pre_scale = to_consensus_scale(pre);
+    let post_scale = compute_post_consensus_reputation(&pre_scale, updates);
+    let drifts = verify_reputation_conservation(&pre_scale, &post_scale)?;
+    Ok((from_consensus_scale(post_scale)?, drifts))
+}
+
 #[derive(Clone)]
 pub struct VotingSystem {
     databases: VotingDatabases,
@@ -173,10 +317,6 @@ impl VotingSystem {
         current_height: u32,
     ) -> Result<Option<ConsensusResult>, Error> {
         let period_id = period.id;
-        use crate::math::voting::{
-            SparseVoteMatrix, VotingWeightVector,
-            calculate_consensus as math_calculate_consensus,
-        };
 
         let existing_outcomes = self
             .databases
@@ -264,16 +404,6 @@ impl VotingSystem {
         }
         let reputations = to_consensus_scale(&unit_reputations);
 
-        let mut voters: Vec<_> = reputations.keys().copied().collect();
-        voters.sort();
-        let mut decisions: Vec<_> = all_decision_ids
-            .iter()
-            .copied()
-            .filter(|decision_id| decision_id.is_standard())
-            .collect();
-        decisions.sort();
-        let has_standard_decisions = !decisions.is_empty();
-
         let mut scaled_decisions: HashSet<DecisionId> = HashSet::new();
         let mut categorical_decisions: HashMap<DecisionId, u16> =
             HashMap::new();
@@ -290,106 +420,35 @@ impl VotingSystem {
             }
         }
 
-        let mut reveal_heights = HashMap::new();
-        let mut vote_matrix = SparseVoteMatrix::new(voters, decisions);
-        let mut unguaranteed_votes: BTreeMap<
-            DecisionId,
-            BTreeMap<crate::types::Address, (f64, f64)>,
-        > = BTreeMap::new();
-
-        for (vote_key, vote_entry) in &all_votes {
-            let Some(&weight) = reputations.get(&vote_key.voter_address) else {
-                continue;
-            };
-            let vote_value = vote_entry.to_float();
-            if vote_key.decision_id.is_standard() {
-                reveal_heights
-                    .insert(vote_key.voter_address, vote_entry.block_height);
-                vote_matrix
-                    .set_vote(
-                        vote_key.voter_address,
-                        vote_key.decision_id,
-                        vote_value,
-                    )
-                    .map_err(|e| Error::InvalidTransaction {
-                        reason: format!("Failed to set vote in matrix: {e:?}"),
-                    })?;
-            } else {
-                unguaranteed_votes
-                    .entry(vote_key.decision_id)
-                    .or_default()
-                    .insert(vote_key.voter_address, (vote_value, weight));
-            }
-        }
-
-        let math_result = if has_standard_decisions {
-            let weight_vector =
-                VotingWeightVector::from_reputation_map(&reputations);
-            Some(
-                math_calculate_consensus(
-                    &vote_matrix,
-                    &weight_vector,
-                    &scaled_decisions,
-                    &categorical_decisions,
-                    &reveal_heights,
-                )
-                .map_err(|e| Error::InvalidTransaction {
-                    reason: format!("Failed to calculate consensus: {e:?}"),
-                })?,
-            )
-        } else {
-            None
-        };
+        let votes: Vec<RevealedVote> = all_votes
+            .iter()
+            .map(|(vote_key, vote_entry)| RevealedVote {
+                voter: vote_key.voter_address,
+                decision_id: vote_key.decision_id,
+                value: vote_entry.to_float(),
+                height: vote_entry.block_height,
+            })
+            .collect();
+        let ResolvedVotes {
+            outcomes: resolved,
+            math: math_result,
+        } = resolve_votes(
+            all_decision_ids,
+            &reputations,
+            &scaled_decisions,
+            &categorical_decisions,
+            &votes,
+        )?;
 
         let mut period_stats = self
             .databases
             .get_period_stats(rotxn, period_id)?
             .unwrap_or_else(|| VotingPeriodStats::new(period_id, 0));
 
-        let mut resolved: Vec<(DecisionId, Option<f64>, Option<Option<u16>>)> =
-            Vec::new();
         if let Some(math_result) = &math_result {
             period_stats.first_loading =
                 Some(math_result.first_loading.clone());
             period_stats.certainty = Some(math_result.certainty);
-
-            resolved.extend(math_result.outcomes.iter().map(
-                |(decision_id, outcome_value)| {
-                    (
-                        *decision_id,
-                        *outcome_value,
-                        math_result
-                            .categorical_winners
-                            .get(decision_id)
-                            .copied(),
-                    )
-                },
-            ));
-        }
-
-        for (decision_id, votes) in &unguaranteed_votes {
-            let votes: Vec<(f64, f64)> = votes.values().copied().collect();
-            let Some((outcome_value, winner)) =
-                crate::math::voting::oracle::resolve_unguaranteed(
-                    &votes,
-                    scaled_decisions.contains(decision_id),
-                    categorical_decisions.get(decision_id).copied(),
-                )
-                .map_err(|e| Error::InvalidTransaction {
-                    reason: format!(
-                        "Failed to resolve non-standard decision: {e:?}"
-                    ),
-                })?
-            else {
-                continue;
-            };
-            resolved.push((
-                *decision_id,
-                Some(outcome_value),
-                categorical_decisions
-                    .contains_key(decision_id)
-                    .then_some(winner),
-            ));
         }
 
         let mut decision_outcomes = Vec::new();
@@ -554,21 +613,13 @@ impl VotingSystem {
 
         let pre_consensus_reputation =
             state.reputation().get_all_reputations(rwtxn)?;
-        let pre_consensus_scale = to_consensus_scale(&pre_consensus_reputation);
-
-        let post_consensus_scale = compute_post_consensus_reputation(
-            &pre_consensus_scale,
+        let (
+            post_consensus_reputation,
+            (pre_sum, post_sum, block_drift, anchor_drift),
+        ) = reputation_after_consensus(
+            &pre_consensus_reputation,
             &result.updated_reputations,
-        );
-
-        let (pre_sum, post_sum, block_drift, anchor_drift) =
-            verify_reputation_conservation(
-                &pre_consensus_scale,
-                &post_consensus_scale,
-            )?;
-
-        let post_consensus_reputation =
-            from_consensus_scale(post_consensus_scale)?;
+        )?;
 
         let reputation_changes: BTreeMap<_, _> = result
             .updated_reputations

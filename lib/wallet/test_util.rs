@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use crate::types::{
     Accumulator, Address, GetValue, OutPoint, Output, OutputContent,
-    PointedOutput,
+    PointedOutput, transaction::outpoint::DEPOSIT_MATURITY,
 };
 
 use crate::types::Txid;
@@ -14,6 +14,7 @@ pub(super) fn options(spend_zero_conf_change: bool) -> SpendOptions {
     SpendOptions {
         spend_height: 0,
         main_height: 0,
+        deposit_maturity: DEPOSIT_MATURITY,
         spend_zero_conf_change,
     }
 }

@@ -560,6 +560,65 @@ pub struct PeriodPricingSummary {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct SimulatedVoter {
+    pub reputation: Votecoin,
+    /// Block that the ballot was revealed in. Defaults to 1.
+    pub reveal_height: Option<u32>,
+}
+
+/// A made-up voting period. Voter reputations must sum to all votecoin.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct VoteSimulateRequest {
+    pub voters: Vec<SimulatedVoter>,
+    pub decisions: Vec<DecisionType>,
+    /// One row per voter and one value per decision, in real units as
+    /// `vote_submit` takes them. `None` casts no vote.
+    pub votes: Vec<Vec<Option<f64>>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct SimulatedDecision {
+    /// In real units. 0.5 when the decision took no votes.
+    pub outcome: f64,
+    pub categorical_winner: Option<u16>,
+    pub had_votes: bool,
+    /// Reputation-weighted mean of the votes on the 0 to 1 scale, before it
+    /// is caught to 0, 0.5 or 1. None for a categorical decision.
+    pub weighted_mean: Option<f64>,
+    /// Share of reputation that voted the outcome
+    pub certainty: Option<f64>,
+    /// Both sides voted and the reputation before the period sat between
+    /// them
+    pub deadlocked: bool,
+}
+
+/// How the reputation of one voter was made, in shares of all reputation
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct SimulatedVoterTrace {
+    /// Score on the first principal component
+    pub first_score: f64,
+    /// Reputation from the scores alone
+    pub raw_reputation: f64,
+    /// Raw reputation blended with the reputation before the period
+    pub smooth_reputation: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct VoteSimulateResponse {
+    pub decisions: Vec<SimulatedDecision>,
+    /// One per voter, in request order
+    pub score_changes: Vec<ScoreChange>,
+    pub first_loading: Vec<f64>,
+    pub certainty: f64,
+    /// One per voter, in request order. Empty when no reputation was scored.
+    pub voter_traces: Vec<SimulatedVoterTrace>,
+    /// Width of the band around 0.5 in which a binary decision stays
+    /// unresolved
+    pub catch_tolerance: f64,
+    pub algorithm_version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct CalculateInitialLiquidityRequest {
     pub beta: f64,
     /// Dimension specification in bracket notation (alternative to num_outcomes)

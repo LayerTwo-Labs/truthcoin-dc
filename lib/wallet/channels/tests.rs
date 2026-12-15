@@ -18,6 +18,7 @@ use crate::{
             ChannelStateType::{Close, Update},
             SignedChannelState,
         },
+        transaction::outpoint::DEPOSIT_MATURITY,
     },
 };
 
@@ -32,6 +33,7 @@ const TERMS: MarketTerms = MarketTerms {
 const OPTIONS: SpendOptions = SpendOptions {
     spend_height: 0,
     main_height: 0,
+    deposit_maturity: DEPOSIT_MATURITY,
     spend_zero_conf_change: false,
 };
 

@@ -9,8 +9,7 @@ use sneed::{DbError, EnvError, RwTxnError};
 use crate::types::{
     Accumulator, Address, AmountOverflowError, CoinbaseTxid, GetValue, InPoint,
     OutPoint, OutPointKey, Output, OutputContent, SpentOutput, Transaction,
-    transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
-    wallet::Balance,
+    transaction::outpoint::COINBASE_MATURITY, wallet::Balance,
 };
 
 use super::{
@@ -127,10 +126,9 @@ impl Wallet {
             OutPoint::Deposit(bitcoin::OutPoint { txid, vout: _ }) => {
                 let deposit_height =
                     self.deposit_mainchain_height.get(rotxn, txid)?;
-                Ok(options
-                    .main_height
-                    .checked_sub(deposit_height)
-                    .is_some_and(|height_diff| height_diff >= DEPOSIT_MATURITY))
+                Ok(options.main_height.checked_sub(deposit_height).is_some_and(
+                    |height_diff| height_diff >= options.deposit_maturity,
+                ))
             }
             OutPoint::Regular { .. }
             | OutPoint::MarketFunds { .. }
@@ -639,8 +637,10 @@ mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
     use crate::types::{
-        Address, CoinbaseTxid, OutPoint, Output, OutputContent,
-        transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
+        Address, CoinbaseTxid, Network, OutPoint, Output, OutputContent,
+        transaction::outpoint::{
+            COINBASE_MATURITY, DEPOSIT_MATURITY, SIGNET_DEPOSIT_MATURITY,
+        },
     };
 
     use crate::wallet::test_util::{
@@ -882,6 +882,7 @@ mod tests {
                 SpendOptions {
                     spend_height,
                     main_height,
+                    deposit_maturity: DEPOSIT_MATURITY,
                     spend_zero_conf_change: false,
                 },
             )
@@ -894,12 +895,23 @@ mod tests {
         assert_eq!(selected.coins.keys().collect::<Vec<_>>(), [&coinbase]);
         let selected = pick(0, 100 + DEPOSIT_MATURITY)?;
         assert_eq!(selected.coins.keys().collect::<Vec<_>>(), [&deposit]);
+        let selected = wallet.select_coins(
+            bitcoin::Amount::from_sat(1),
+            SpendOptions {
+                spend_height: 0,
+                main_height: 100 + SIGNET_DEPOSIT_MATURITY,
+                deposit_maturity: Network::Signet.deposit_maturity(),
+                spend_zero_conf_change: false,
+            },
+        )?;
+        assert_eq!(selected.coins.keys().collect::<Vec<_>>(), [&deposit]);
         let mut utxos = wallet.get_utxos()?;
         wallet.retain_mature(
             &mut utxos,
             SpendOptions {
                 spend_height: 10 + COINBASE_MATURITY,
                 main_height: 100 + DEPOSIT_MATURITY - 1,
+                deposit_maturity: DEPOSIT_MATURITY,
                 spend_zero_conf_change: false,
             },
         )?;
