@@ -274,7 +274,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Install windows-specific deps
-        run: sudo apt install mingw-w64
+        # Only the 64-bit toolchain. The download is retried on its own, since
+        # the Ubuntu mirror can stall for longer than the job may run.
+        run: |
+          packages="gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 mingw-w64-x86-64-dev"
+          for attempt in 1 2 3; do
+            sudo timeout 180 apt-get install -y --no-install-recommends --download-only $packages && break
+          done
+          sudo timeout 180 apt-get install -y --no-install-recommends $packages
         if: ${{ matrix.name == 'x86_64-pc-windows-gnu' }}
 
       - uses: actions/checkout@v6
