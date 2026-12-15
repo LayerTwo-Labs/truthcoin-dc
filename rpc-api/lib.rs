@@ -120,8 +120,9 @@ pub mod node {
             MarketData, MarketDimension, MarketDimensionKind, MarketOutcome,
             MarketPricePoint, MarketResolution, MarketStatus, MarketSummary,
             ParticipationStats, PeriodPricingSummary, PeriodStats, ScoreChange,
-            SharePosition, UserHoldings, VoteFilter, VoteInfo, VoterInfo,
-            VoterInfoFull, VotingPeriodFull, WinningOutcome,
+            SharePosition, SimulatedDecision, SimulatedVoter, UserHoldings,
+            VoteFilter, VoteInfo, VoteSimulateRequest, VoteSimulateResponse,
+            VoterInfo, VoterInfoFull, VotingPeriodFull, WinningOutcome,
         },
         open_api, schema,
     };
@@ -400,7 +401,8 @@ pub mod node {
             MerkleRoot, OfferId, OutPoint, Output,
             OutputContent, Outputs, ParticipationStats, PeerConnectionStatus,
             PeriodStats, ScoreChange, SharePosition, Signature, SpentOutput,
-            ShareDelta, SignedChannelState, SignedOffer, Transaction,
+            ShareDelta, SignedChannelState, SignedOffer, SimulatedDecision,
+            SimulatedVoter, Transaction,
             TxData, TxIn, Txid,
             Votecoin, VotecoinOffer, WinningOutcome, WithdrawalBundle,
             WithdrawalBundleInfo, WithdrawalBundleStatus, schema::BitcoinAddr,
@@ -715,6 +717,15 @@ pub mod node {
             &self,
             period_id: Option<u32>,
         ) -> RpcResult<Option<VotingPeriodFull>>;
+
+        /// Resolve a made-up voting period as a block would, changing
+        /// nothing
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "vote_simulate")]
+        async fn vote_simulate(
+            &self,
+            request: VoteSimulateRequest,
+        ) -> RpcResult<VoteSimulateResponse>;
 
         /// Get full voter information
         #[open_api_method(output_schema(ToSchema))]

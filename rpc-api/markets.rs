@@ -560,6 +560,41 @@ pub struct PeriodPricingSummary {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct SimulatedVoter {
+    pub reputation: Votecoin,
+    /// Block that the ballot was revealed in. Defaults to 1.
+    pub reveal_height: Option<u32>,
+}
+
+/// A made-up voting period. Voter reputations must sum to all votecoin.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct VoteSimulateRequest {
+    pub voters: Vec<SimulatedVoter>,
+    pub decisions: Vec<DecisionType>,
+    /// One row per voter and one value per decision, in real units as
+    /// `vote_submit` takes them. `None` casts no vote.
+    pub votes: Vec<Vec<Option<f64>>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct SimulatedDecision {
+    /// In real units. 0.5 when the decision took no votes.
+    pub outcome: f64,
+    pub categorical_winner: Option<u16>,
+    pub had_votes: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct VoteSimulateResponse {
+    pub decisions: Vec<SimulatedDecision>,
+    /// One per voter, in request order
+    pub score_changes: Vec<ScoreChange>,
+    pub first_loading: Vec<f64>,
+    pub certainty: f64,
+    pub algorithm_version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct CalculateInitialLiquidityRequest {
     pub beta: f64,
     /// Dimension specification in bracket notation (alternative to num_outcomes)
