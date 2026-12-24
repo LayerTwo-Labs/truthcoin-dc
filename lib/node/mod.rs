@@ -12,7 +12,8 @@ use sneed::{DbError, Env, EnvError, RoTxn, RwTxn, RwTxnError};
 use tokio::sync::Mutex;
 use tonic::transport::Channel;
 use truthcoin_dc_types::{
-    M6id, WithdrawalBundleStatus, state::WithdrawalBundleInfo,
+    M6id, WithdrawalBundleStatus,
+    state::{KnownWithdrawalBundle, WithdrawalBundleInfo},
 };
 
 use crate::{
@@ -1366,6 +1367,18 @@ where
         } else {
             Ok(None)
         }
+    }
+
+    /// The withdrawal bundles this sidechain built, oldest first.
+    pub fn known_withdrawal_bundles(
+        &self,
+    ) -> Result<Vec<KnownWithdrawalBundle>, Error> {
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        let res = self
+            .state
+            .known_withdrawal_bundles(&rotxn)
+            .map_err(DbError::from)?;
+        Ok(res)
     }
 
     pub fn try_get_pending_withdrawal_bundle(

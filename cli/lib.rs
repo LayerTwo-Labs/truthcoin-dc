@@ -302,6 +302,8 @@ pub enum Command {
     },
     /// Get the height of the latest failed withdrawal bundle
     LatestFailedWithdrawalBundleHeight,
+    /// List the withdrawal bundles this sidechain built, oldest first
+    ListWithdrawalBundles,
     /// List peers
     ListPeers,
     /// List the transactions that the mempool holds
@@ -1083,6 +1085,10 @@ where
         Command::InvalidateBlock { block_hash } => {
             let () = rpc_client.invalidate_block(block_hash).await?;
             String::default()
+        }
+        Command::ListWithdrawalBundles => {
+            let bundles = rpc_client.list_withdrawal_bundles().await?;
+            serde_json::to_string_pretty(&bundles)?
         }
         Command::LatestFailedWithdrawalBundleHeight => {
             let height =

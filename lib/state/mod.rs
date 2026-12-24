@@ -23,7 +23,9 @@ use crate::{
         authorization::{self, BatchVerificationContext},
         channel::ChannelId,
         proto::mainchain::TwoWayPegData,
-        state::{MarketUtxoChanges, WithdrawalBundleInfo},
+        state::{
+            KnownWithdrawalBundle, MarketUtxoChanges, WithdrawalBundleInfo,
+        },
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
     },
     util::Watchable,
@@ -635,6 +637,32 @@ impl State {
             return Ok(None);
         };
         Ok(Some((bundle_info, bundle_status.latest().value)))
+    }
+
+    /// The withdrawal bundles this sidechain built, oldest first.
+    pub fn known_withdrawal_bundles(
+        &self,
+        rotxn: &RoTxn,
+    ) -> Result<Vec<KnownWithdrawalBundle>, db_error::Iter> {
+        let mut bundles: Vec<_> = self
+            .withdrawal_bundles
+            .iter(rotxn)?
+            .filter_map(|(m6id, (info, status))| {
+                let WithdrawalBundleInfo::Known(bundle) = info else {
+                    return Ok(None);
+                };
+                let latest = status.latest();
+                Ok(Some(KnownWithdrawalBundle {
+                    m6id,
+                    bundle,
+                    height_created: status.earliest().height,
+                    status: latest.value,
+                    status_height: latest.height,
+                }))
+            })
+            .collect()?;
+        bundles.sort_by_key(|known| (known.height_created, known.m6id));
+        Ok(bundles)
     }
 
     /// Get the current Utreexo accumulator
