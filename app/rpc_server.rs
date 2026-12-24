@@ -1234,6 +1234,12 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         Ok(self.app.node.mainchain_sync_progress())
     }
 
+    async fn list_withdrawal_bundles(
+        &self,
+    ) -> RpcResult<Vec<truthcoin_dc::types::state::KnownWithdrawalBundle>> {
+        self.app.node.known_withdrawal_bundles().map_err(custom_err)
+    }
+
     async fn pending_withdrawal_bundle(
         &self,
     ) -> RpcResult<Option<WithdrawalBundle>> {

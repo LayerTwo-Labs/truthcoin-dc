@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{OutPoint, Output, WithdrawalBundle};
+use crate::{M6id, OutPoint, Output, WithdrawalBundle, WithdrawalBundleStatus};
 
 /// Information we have regarding a withdrawal bundle
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
@@ -67,4 +67,16 @@ impl MarketUtxoChanges {
     pub fn is_empty(&self) -> bool {
         self.creates.is_empty() && self.deletes.is_empty()
     }
+}
+
+/// A withdrawal bundle this sidechain built
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct KnownWithdrawalBundle {
+    pub m6id: M6id,
+    pub bundle: WithdrawalBundle,
+    /// Sidechain height at which the bundle was created
+    pub height_created: u32,
+    pub status: WithdrawalBundleStatus,
+    /// Sidechain height at which the bundle reached its status
+    pub status_height: u32,
 }

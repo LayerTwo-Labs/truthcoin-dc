@@ -104,7 +104,10 @@ pub mod node {
         decision::DecisionType,
         market::MarketId,
         net::{Peer, PeerAddress, PeerConnectionStatus},
-        state::{MarketUtxo, MarketUtxoReason, WithdrawalBundleInfo},
+        state::{
+            KnownWithdrawalBundle, MarketUtxo, MarketUtxoReason,
+            WithdrawalBundleInfo,
+        },
         transaction::Outputs,
     };
     use typewit::const_marker::Bool;
@@ -515,6 +518,12 @@ pub mod node {
             &self,
             m6id: M6id,
         ) -> RpcResult<Option<GetWithdrawalBundleResponse>>;
+
+        /// List the withdrawal bundles this sidechain built, oldest first
+        #[method(name = "list_withdrawal_bundles")]
+        async fn list_withdrawal_bundles(
+            &self,
+        ) -> RpcResult<Vec<KnownWithdrawalBundle>>;
 
         /// Get the current block count
         #[method(name = "getblockcount")]
