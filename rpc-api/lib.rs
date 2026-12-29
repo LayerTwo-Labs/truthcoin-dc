@@ -756,6 +756,23 @@ pub mod node {
     }
 }
 
+pub mod events {
+    use jsonrpsee::{core::SubscriptionResult, proc_macros::rpc};
+    use truthcoin_dc_types::NodeEvent;
+
+    #[rpc(client, server)]
+    pub trait Rpc {
+        /// Subscribe to tip and mempool changes. The node closes the
+        /// subscription with an error if the subscriber falls behind.
+        #[subscription(
+            name = "subscribe_events",
+            unsubscribe = "unsubscribe_events",
+            item = NodeEvent
+        )]
+        async fn subscribe_events(&self) -> SubscriptionResult;
+    }
+}
+
 pub mod wallet {
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;

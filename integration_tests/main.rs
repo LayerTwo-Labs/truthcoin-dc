@@ -11,6 +11,7 @@ mod channel_reorg;
 mod ibd;
 mod integration_test;
 mod mainchain_tls;
+mod node_events;
 mod production_periods;
 mod receive_address;
 mod roundtrip;
