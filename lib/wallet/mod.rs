@@ -20,7 +20,7 @@ use crate::{
         Output, OutputContent, PointedOutput, RevealBallot, SpentOutput,
         Transaction, TxData, UtreexoError, UtreexoNodeHash, VERSION,
         VerifyingKey, Version,
-        authorization::{self},
+        authorization::{self, actor_to_prove},
         bip32::{self, VOTER_ADDRESS_INDEX},
         channel::{ChannelId, ChannelRecord},
         hash,
@@ -140,42 +140,6 @@ impl Fee {
             Self::Trade => Ok(bitcoin::Amount::ZERO),
         }
     }
-}
-
-/// The address that a transaction's actor proof must prove, when no input
-/// already proves it
-fn actor_to_prove(
-    transaction: &Transaction,
-    input_addresses: &HashSet<Address>,
-) -> Option<Address> {
-    use crate::types::TransactionData;
-
-    let actor = match &transaction.data {
-        Some(TransactionData::Trade { trader, deltas, .. })
-            if deltas.iter().any(|delta| delta.shares < 0) =>
-        {
-            *trader
-        }
-        Some(TransactionData::TransferReputation { sender, .. })
-        | Some(TransactionData::SendShares { sender, .. }) => *sender,
-        Some(TransactionData::ChannelClose { closer, .. }) => *closer,
-        Some(TransactionData::ChannelOpen {
-            parties, opening, ..
-        }) => {
-            *parties
-                .iter()
-                .zip(opening)
-                .find(|(party, balance)| {
-                    balance.holds_shares() && !input_addresses.contains(party)
-                })?
-                .0
-        }
-        Some(TransactionData::CancelOffer { offer }) => offer.seller,
-        Some(TransactionData::SubmitBallot { voter, .. })
-        | Some(TransactionData::RevealBallot { voter, .. }) => *voter,
-        _ => return None,
-    };
-    (!input_addresses.contains(&actor)).then_some(actor)
 }
 
 /// A transaction spending `selected`, with a Utreexo proof of its confirmed
