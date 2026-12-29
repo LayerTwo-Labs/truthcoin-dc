@@ -26,6 +26,7 @@ pub use block_index::{
 pub mod channel;
 pub mod decision;
 pub mod error;
+pub mod fee;
 pub use error::{
     AmountOverflow as AmountOverflowError,
     AmountUnderflow as AmountUnderflowError, ComputeFee as ComputeFeeError,
