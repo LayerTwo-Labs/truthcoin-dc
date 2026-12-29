@@ -15,7 +15,6 @@ tonic-prost-build = { workspace = true }
 [dependencies]
 async-lock = { workspace = true }
 bincode = { workspace = true }
-bip32ish = { workspace = true }
 bitcoin = { workspace = true }
 blake3 = { workspace = true }
 borsh = { workspace = true }

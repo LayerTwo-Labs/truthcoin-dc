@@ -7510,7 +7510,6 @@ dependencies = [
  "anyhow",
  "async-lock",
  "bincode",
- "bip32ish",
  "bitcoin",
  "blake3",
  "borsh",
@@ -7693,6 +7692,7 @@ version = "1.0.1"
 dependencies = [
  "anyhow",
  "bech32",
+ "bip32ish",
  "bitcoin",
  "blake3",
  "borsh",
