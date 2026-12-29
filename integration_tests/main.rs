@@ -8,6 +8,7 @@ mod block_index;
 mod block_template;
 mod block_template_address;
 mod channel_reorg;
+mod external_signer;
 mod ibd;
 mod integration_test;
 mod mainchain_tls;
