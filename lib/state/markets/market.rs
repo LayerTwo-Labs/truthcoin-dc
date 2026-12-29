@@ -1,11 +1,9 @@
-use borsh::BorshSerialize;
 use ndarray::{Array, Ix1};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::state::decisions::{Decision, DecisionId};
 use crate::types::Address;
-use crate::types::hashes;
 
 use super::types::{
     DEFAULT_STEP_FEE_SATS, DEFAULT_TRADING_FEE, DimensionSpec, MarketError,
@@ -13,6 +11,8 @@ use super::types::{
 };
 use crate::math::lmsr::MAX_OUTCOMES;
 use crate::math::markets;
+
+pub use truthcoin_dc_types::market::compute_market_id;
 
 /// Market metadata. The LMSR `beta` parameter is derived from the author-funded
 /// liquidity base (the creation seed plus any `amplify_beta` deposits, excluding
@@ -358,34 +358,6 @@ impl Market {
             &self.dimension_specs,
         )
     }
-}
-
-/// Compute market ID from content fields.
-pub fn compute_market_id(
-    title: &str,
-    description: &str,
-    creator_address: &Address,
-    dimension_specs: &[DimensionSpec],
-) -> MarketId {
-    #[derive(BorshSerialize)]
-    struct MarketIdInput<'a> {
-        title: &'a str,
-        description: &'a str,
-        creator_address: &'a Address,
-        dimension_specs: &'a [DimensionSpec],
-    }
-
-    let input = MarketIdInput {
-        title,
-        description,
-        creator_address,
-        dimension_specs,
-    };
-
-    let hash_bytes = hashes::hash(&input);
-    let mut id_bytes = [0u8; 6];
-    id_bytes.copy_from_slice(&hash_bytes[0..6]);
-    MarketId(id_bytes)
 }
 
 impl Market {
