@@ -94,6 +94,15 @@ pub struct WithdrawalBundleEvent {
     pub status: WithdrawalBundleEventStatus,
 }
 
+/// A change to the tip or the mempool, sent after the change is committed
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type")]
+pub enum NodeEvent {
+    NewTip { hash: BlockHash, height: u32 },
+    MempoolAdd { txid: Txid, tx: Box<Transaction> },
+    MempoolRemove { txid: Txid },
+}
+
 pub static OP_DRIVECHAIN_SCRIPT: LazyLock<bitcoin::ScriptBuf> =
     LazyLock::new(|| {
         let mut script = bitcoin::ScriptBuf::new();
