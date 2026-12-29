@@ -22,6 +22,7 @@ use crate::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
     },
     mainchain_tls::mainchain_tls_trial,
+    node_events::node_events_trial,
     production_periods::production_periods_trial,
     receive_address::receive_address_trial,
     roundtrip::roundtrip_trial,
@@ -205,6 +206,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         mainchain_tls_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        node_events_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),
