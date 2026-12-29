@@ -7701,6 +7701,7 @@ dependencies = [
  "curve25519-dalek 5.1.0",
  "frost-core",
  "frost-ristretto255",
+ "getrandom 0.2.17",
  "hashlink 0.12.2",
  "heed",
  "libes",
