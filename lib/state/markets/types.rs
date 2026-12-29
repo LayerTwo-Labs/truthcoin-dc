@@ -6,10 +6,9 @@ use crate::state::decisions::DecisionId;
 use crate::types::Address;
 use thiserror::Error as ThisError;
 
-pub use truthcoin_dc_types::market::{DimensionSpec, MarketId};
-
-/// Default LMSR beta parameter (liquidity depth)
-pub const DEFAULT_MARKET_BETA: f64 = 7.0;
+pub use truthcoin_dc_types::market::{
+    DEFAULT_MARKET_BETA, DimensionSpec, MarketId,
+};
 
 /// Default trading fee (0.5%)
 pub const DEFAULT_TRADING_FEE: f64 = 0.005;

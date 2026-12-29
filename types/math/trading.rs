@@ -1,9 +1,9 @@
-//! All LMSR and trading fee calculations. No code outside `lib/math/`
+//! All LMSR and trading fee calculations. No code outside `math/`
 //! should call `lmsr.rs` directly.
 
 use super::lmsr::{LmsrError, LmsrService};
 use super::safe_math::{Rounding, SatoshiError, to_sats};
-use crate::types::ShareDelta;
+use crate::ShareDelta;
 use ndarray::Array1;
 
 /// Minimum trading fee in satoshis.
@@ -188,11 +188,11 @@ pub fn derive_beta_from_liquidity(
     num_outcomes: usize,
 ) -> f64 {
     if num_outcomes <= 1 {
-        return crate::state::markets::DEFAULT_MARKET_BETA;
+        return crate::market::DEFAULT_MARKET_BETA;
     }
     let ln_outcomes = libm::log(num_outcomes as f64);
     if ln_outcomes <= 0.0 {
-        return crate::state::markets::DEFAULT_MARKET_BETA;
+        return crate::market::DEFAULT_MARKET_BETA;
     }
     liquidity_sats as f64 / ln_outcomes
 }

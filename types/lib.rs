@@ -40,6 +40,7 @@ pub use hashes::{
 pub mod keys;
 pub use keys::{EncryptionPubKey, VerifyingKey};
 pub mod market;
+pub mod math;
 pub mod net;
 pub mod offer;
 pub use offer::{SignedOffer, VotecoinOffer};

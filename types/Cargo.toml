@@ -14,7 +14,9 @@ frost-ristretto255 = { workspace = true, features = ["serde"] }
 hashlink = { workspace = true, features = ["serde_impl"] }
 heed = { workspace = true, optional = true }
 libes = { workspace = true }
+libm = { workspace = true }
 merkle-cbt = { workspace = true }
+ndarray = { workspace = true }
 nonempty = { workspace = true }
 rand = { workspace = true, features = ["chacha"] }
 rayon = { workspace = true }

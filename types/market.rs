@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::decision::DecisionId;
 
+/// Default LMSR beta parameter (liquidity depth)
+pub const DEFAULT_MARKET_BETA: f64 = 7.0;
+
 #[derive(
     Debug, Clone, Serialize, Deserialize, PartialEq, Eq, BorshSerialize,
 )]
