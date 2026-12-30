@@ -2,18 +2,22 @@
 
 [dependencies]
 bech32 = { workspace = true }
+bincode = { workspace = true }
+bip32ish = { workspace = true }
 bitcoin = { workspace = true, features = ["serde"] }
 blake3 = { workspace = true }
 borsh = { workspace = true, features = ["derive"] }
 clap = { workspace = true, features = ["derive"], optional = true }
 const-hex = { workspace = true, features = ["serde"] }
-curve25519-dalek = { workspace = true, features = ["serde"] }
+curve25519-dalek = { workspace = true, features = ["group", "serde"] }
 frost-core = { workspace = true, features = ["internals"] }
 frost-ristretto255 = { workspace = true, features = ["serde"] }
 hashlink = { workspace = true, features = ["serde_impl"] }
 heed = { workspace = true, optional = true }
 libes = { workspace = true }
+libm = { workspace = true }
 merkle-cbt = { workspace = true }
+ndarray = { workspace = true }
 nonempty = { workspace = true }
 rand = { workspace = true, features = ["chacha"] }
 rayon = { workspace = true }
@@ -54,3 +58,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 version.workspace = true
+
+# libes uses rand_core 0.6, whose getrandom needs the js backend on wasm32
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

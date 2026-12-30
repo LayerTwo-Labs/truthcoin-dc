@@ -2,22 +2,22 @@
 
 use std::collections::HashSet;
 
-use bip32ish::U31;
 use byteorder::{BigEndian, ByteOrder};
 use fallible_iterator::FallibleIterator as _;
 use sneed::{DbError, EnvError, RwTxnError};
 
 use crate::types::{
-    Address, AuthorizedTransaction, EncryptionPubKey, OutPointKey,
-    THIS_SIDECHAIN, Transaction, VerifyingKey,
+    Address, AuthorizedTransaction, EncryptionPubKey, OutPointKey, Transaction,
+    VerifyingKey,
     authorization::{
         self, Authorization, Signature, SigningKey, get_address,
         rand_core::CryptoRng,
     },
+    bip32,
 };
 
 use super::{
-    ADDRESS_LOOKAHEAD, Error, KeyPurpose, RoTxn, RwTxn, VOTER_ADDRESS_INDEX,
+    ADDRESS_LOOKAHEAD, Error, RoTxn, RwTxn, VOTER_ADDRESS_INDEX,
     VkDoesNotExistError, Wallet, actor_to_prove,
 };
 
@@ -306,37 +306,13 @@ impl Wallet {
         Ok(last_index)
     }
 
-    /// Derive the xpriv at
-    /// m/43'/1899'/<purpose>'/<SIDECHAIN_NUMBER>'/0'/index
-    /// (m / bip43 purpose / eCash Token / purpose / sidechain number /
-    /// account / index)
-    pub(super) fn get_xpriv(
-        &self,
-        rotxn: &RoTxn,
-        purpose: KeyPurpose,
-        index: u32,
-    ) -> Result<super::bip32::Xpriv, Error> {
+    fn get_seed<'a>(&self, rotxn: &'a RoTxn) -> Result<&'a [u8], Error> {
         let seed = self
             .seed
             .try_get(rotxn, &0)
             .map_err(DbError::from)?
             .ok_or(Error::NoSeed)?;
-        let mut xpriv = super::bip32::new_master_xpriv(seed);
-        xpriv = xpriv.derive_hardened(U31::new(43).unwrap())?;
-        xpriv = xpriv.derive_hardened(U31::new(1899).unwrap())?;
-        xpriv = xpriv.derive_hardened(U31::new(purpose as u32).unwrap())?;
-        xpriv =
-            xpriv.derive_hardened(U31::new(THIS_SIDECHAIN as u32).unwrap())?;
-        xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-        match bip32ish::ChildIndex::from(index) {
-            bip32ish::ChildIndex::Hardened { index } => {
-                xpriv = xpriv.derive_hardened(index)?;
-            }
-            bip32ish::ChildIndex::NonHardened { index } => {
-                xpriv = xpriv.derive_non_hardened(index)?;
-            }
-        }
-        Ok(xpriv)
+        Ok(seed)
     }
 
     /// Derive the voter address, and each address up to `ADDRESS_LOOKAHEAD`
@@ -387,10 +363,9 @@ impl Wallet {
         rotxn: &RoTxn,
         index: u32,
     ) -> Result<SigningKey, Error> {
-        let xpriv = self.get_xpriv(rotxn, KeyPurpose::TxSigning, index)?;
-        let sk = SigningKey::from_scalar(xpriv.secret_scalar)
-            .expect("expected secret scalar to be non-zero");
-        Ok(sk)
+        let signing_key =
+            bip32::derive_signing_key(self.get_seed(rotxn)?, index)?;
+        Ok(signing_key)
     }
 
     /// Get the tx signing key that corresponds to the provided address
@@ -420,8 +395,8 @@ impl Wallet {
         rotxn: &RoTxn,
         index: u32,
     ) -> Result<x25519_dalek::StaticSecret, Error> {
-        let xpriv = self.get_xpriv(rotxn, KeyPurpose::Encryption, index)?;
-        let secret = xpriv.secret_scalar.to_bytes().into();
+        let secret =
+            bip32::derive_encryption_secret(self.get_seed(rotxn)?, index)?;
         Ok(secret)
     }
 
@@ -449,10 +424,9 @@ impl Wallet {
         rotxn: &RoTxn,
         index: u32,
     ) -> Result<SigningKey, Error> {
-        let xpriv = self.get_xpriv(rotxn, KeyPurpose::MessageSigning, index)?;
-        let sk = SigningKey::from_scalar(xpriv.secret_scalar)
-            .expect("expected secret scalar to be non-zero");
-        Ok(sk)
+        let signing_key =
+            bip32::derive_message_signing_key(self.get_seed(rotxn)?, index)?;
+        Ok(signing_key)
     }
 
     /// Get the message signing key that corresponds to the provided

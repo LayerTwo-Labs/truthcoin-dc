@@ -17,10 +17,12 @@ use crate::{
     block_template::block_template_trial,
     block_template_address::block_template_address_trial,
     channel_reorg::channel_reorg_trial,
+    external_signer::external_signer_trial,
     ibd::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
     },
     mainchain_tls::mainchain_tls_trial,
+    node_events::node_events_trial,
     production_periods::production_periods_trial,
     receive_address::receive_address_trial,
     roundtrip::roundtrip_trial,
@@ -208,6 +210,11 @@ pub fn tests(
             file_registry.clone(),
             failure_collector.clone(),
         ),
+        node_events_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
         ibd_trial(
             bin_paths.clone(),
             file_registry.clone(),
@@ -234,6 +241,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         channel_reorg_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        external_signer_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),

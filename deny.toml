@@ -89,6 +89,9 @@ ignore = [
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 comes only from libes and has no AVX-512 backend" },
     { id = "RUSTSEC-2026-0543", reason = "Temporary ignore until cusf-enforcer-mempool migrates to jiff" },
     { id = "RUSTSEC-2026-0372", reason = "eframe 0.31 accessibility uses zvariant_derive 4; removal depends on its migration to zbus 6" },
+    { id = "RUSTSEC-2026-0724", reason = "eframe 0.31 accessibility uses zbus 4; removal depends on its migration to zbus 6" },
+    { id = "RUSTSEC-2026-0740", reason = "eframe 0.31 accessibility uses zbus 4; removal depends on its migration to zbus 6" },
+    { id = "RUSTSEC-2026-0741", reason = "eframe 0.31 accessibility uses zvariant 4; removal depends on its migration to zbus 6" },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.

@@ -9,7 +9,7 @@ use std::{
 use fallible_iterator::{FallibleIterator, IteratorExt};
 use futures::Stream;
 use sneed::{DbError, Env, EnvError, RoTxn, RwTxn, RwTxnError};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
 use tonic::transport::Channel;
 use truthcoin_dc_types::{
     M6id, WithdrawalBundleStatus, state::WithdrawalBundleInfo,
@@ -31,8 +31,8 @@ use crate::{
         Accumulator, Address, AmountOverflowError, Authorized,
         AuthorizedTransaction, BlockHash, BlockIndexEvents, BmmResult, Body,
         Coinbase, FilledTransaction, Header, InPoint, MainchainSyncProgress,
-        Network, NonZeroBitcoinBlockHash, OutPoint, OutPointKey, Output,
-        OutputContent, SpentOutput, Tip, Transaction, TxIn, Txid,
+        Network, NodeEvent, NonZeroBitcoinBlockHash, OutPoint, OutPointKey,
+        Output, OutputContent, SpentOutput, Tip, Transaction, TxIn, Txid,
         WithdrawalBundle,
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
         channel::ChannelId,
@@ -45,6 +45,8 @@ use crate::{
 
 pub(crate) mod error;
 pub use error::Error;
+mod events;
+use events::EventsTaskHandle;
 mod mainchain_task;
 use mainchain_task::MainchainTaskHandle;
 mod net_task;
@@ -194,6 +196,7 @@ where
 #[derive(Clone)]
 struct TaskHandles {
     _dial_known_peers: Arc<DialKnownPeersHandle>,
+    events: EventsTaskHandle,
     mainchain: MainchainTaskHandle,
     net: NetTaskHandle,
 }
@@ -300,6 +303,12 @@ where
         .with_deposit_maturity(network.deposit_maturity());
         let archive = Archive::new(&env)?;
         let mempool = MemPool::new(&env)?;
+        let events_task_handle = EventsTaskHandle::new(
+            env.clone(),
+            state.clone(),
+            mempool.clone(),
+            fatal_error_tx.clone(),
+        );
         let (mainchain_task_handle, mainchain_task_event_rx) =
             MainchainTaskHandle::new(
                 env.clone(),
@@ -335,6 +344,7 @@ where
         );
         let task_handles = TaskHandles {
             _dial_known_peers: Arc::new(dial_known_peers_handle),
+            events: events_task_handle,
             mainchain: mainchain_task_handle,
             net: net_task_handle,
         };
@@ -1631,6 +1641,12 @@ where
             }
         }
         Ok(true)
+    }
+
+    /// Receive each tip and mempool change after its commit.
+    /// The receiver lags if it falls more than its capacity behind.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<NodeEvent> {
+        self.task_handles.events.subscribe()
     }
 
     /// Get a notification whenever the tip changes

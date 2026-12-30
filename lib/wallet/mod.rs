@@ -20,7 +20,8 @@ use crate::{
         Output, OutputContent, PointedOutput, RevealBallot, SpentOutput,
         Transaction, TxData, UtreexoError, UtreexoNodeHash, VERSION,
         VerifyingKey, Version,
-        authorization::{self},
+        authorization::{self, actor_to_prove},
+        bip32::{self, VOTER_ADDRESS_INDEX},
         channel::{ChannelId, ChannelRecord},
         hash,
         keys::Ecies,
@@ -28,7 +29,6 @@ use crate::{
     util::Watchable,
 };
 
-pub mod bip32;
 pub mod channels;
 mod coins;
 mod keys;
@@ -142,42 +142,6 @@ impl Fee {
     }
 }
 
-/// The address that a transaction's actor proof must prove, when no input
-/// already proves it
-fn actor_to_prove(
-    transaction: &Transaction,
-    input_addresses: &HashSet<Address>,
-) -> Option<Address> {
-    use crate::types::TransactionData;
-
-    let actor = match &transaction.data {
-        Some(TransactionData::Trade { trader, deltas, .. })
-            if deltas.iter().any(|delta| delta.shares < 0) =>
-        {
-            *trader
-        }
-        Some(TransactionData::TransferReputation { sender, .. })
-        | Some(TransactionData::SendShares { sender, .. }) => *sender,
-        Some(TransactionData::ChannelClose { closer, .. }) => *closer,
-        Some(TransactionData::ChannelOpen {
-            parties, opening, ..
-        }) => {
-            *parties
-                .iter()
-                .zip(opening)
-                .find(|(party, balance)| {
-                    balance.holds_shares() && !input_addresses.contains(party)
-                })?
-                .0
-        }
-        Some(TransactionData::CancelOffer { offer }) => offer.seller,
-        Some(TransactionData::SubmitBallot { voter, .. })
-        | Some(TransactionData::RevealBallot { voter, .. }) => *voter,
-        _ => return None,
-    };
-    (!input_addresses.contains(&actor)).then_some(actor)
-}
-
 /// A transaction spending `selected`, with a Utreexo proof of its confirmed
 /// inputs
 fn proven_tx(
@@ -208,15 +172,6 @@ fn new_tx(inputs: Vec<(OutPoint, Hash)>, outputs: Vec<Output>) -> Transaction {
         outputs: outputs.into(),
         data: None,
     }
-}
-
-/// Purpose (third path component) of each kind of wallet key
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum KeyPurpose {
-    TxSigning = 0,
-    Encryption = 1,
-    MessageSigning = 2,
 }
 
 #[derive(Clone, Debug)]
@@ -270,8 +225,6 @@ pub struct VkDoesNotExistError {
 #[allow(clippy::duplicated_attributes)]
 #[derive(Debug, Error, Transitive)]
 #[transitive(
-    from(bip32::HardenedDeriveError, bip32::Error),
-    from(bip32::NonHardenedDeriveError, bip32::Error),
     from(db_error::Delete, DbError),
     from(db_error::Get, DbError),
     from(db_error::Put, DbError)
@@ -340,9 +293,6 @@ pub enum Error {
 /// Number of addresses that the wallet watches past the last issued address.
 /// A wallet restored from a seed finds coins on these addresses.
 pub const ADDRESS_LOOKAHEAD: u32 = 20;
-
-/// Index of the voter address. Issued addresses start after it.
-const VOTER_ADDRESS_INDEX: u32 = 0;
 
 /// Marker type for Wallet Env
 pub struct WalletEnv;

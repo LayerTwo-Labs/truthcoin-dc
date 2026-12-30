@@ -1,4 +1,4 @@
-use std::str::FromStr;
+use std::{collections::HashSet, str::FromStr};
 
 use borsh::BorshSerialize;
 use const_hex::FromHex;
@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 
 use crate::{
     Address, AuthorizedTransaction, Body, GetAddress, Transaction,
-    VerifyingKey, error,
+    TransactionData, VerifyingKey, error,
 };
 
 pub use frost_ristretto255::rand_core;
@@ -135,6 +135,40 @@ impl GetAddress for Authorization {
     fn get_address(&self) -> Address {
         get_address(&self.verifying_key)
     }
+}
+
+/// The address that a transaction's actor proof must prove, when no input
+/// already proves it
+pub fn actor_to_prove(
+    transaction: &Transaction,
+    input_addresses: &HashSet<Address>,
+) -> Option<Address> {
+    let actor = match &transaction.data {
+        Some(TransactionData::Trade { trader, deltas, .. })
+            if deltas.iter().any(|delta| delta.shares < 0) =>
+        {
+            *trader
+        }
+        Some(TransactionData::TransferReputation { sender, .. })
+        | Some(TransactionData::SendShares { sender, .. }) => *sender,
+        Some(TransactionData::ChannelClose { closer, .. }) => *closer,
+        Some(TransactionData::ChannelOpen {
+            parties, opening, ..
+        }) => {
+            *parties
+                .iter()
+                .zip(opening)
+                .find(|(party, balance)| {
+                    balance.holds_shares() && !input_addresses.contains(party)
+                })?
+                .0
+        }
+        Some(TransactionData::CancelOffer { offer }) => offer.seller,
+        Some(TransactionData::SubmitBallot { voter, .. })
+        | Some(TransactionData::RevealBallot { voter, .. }) => *voter,
+        _ => return None,
+    };
+    (!input_addresses.contains(&actor)).then_some(actor)
 }
 
 pub fn verify_actor_proof(

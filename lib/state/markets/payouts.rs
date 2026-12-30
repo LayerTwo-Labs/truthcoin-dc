@@ -9,6 +9,11 @@ use crate::types::{Address, MerkleRoot, OutPoint};
 use super::market::Market;
 use super::types::{FeePayoutRecord, FeeRole, MarketId};
 
+pub use truthcoin_dc_types::market::{
+    generate_listing_pool_address, generate_market_author_fee_address,
+    generate_market_treasury_address,
+};
+
 /// Whether a vote matches the consensus. `inconclusive_won` is true only
 /// when "Inconclusive" won a categorical decision's plurality, not on a tie.
 fn is_vote_correct(
@@ -249,29 +254,6 @@ pub fn calculate_fee_distribution(
     });
 
     Ok(fee_payouts)
-}
-
-fn domain_address(domain: &[u8], id: &[u8]) -> Address {
-    use blake3::Hasher;
-    let mut hasher = Hasher::new();
-    hasher.update(domain);
-    hasher.update(id);
-    let hash = hasher.finalize();
-    let mut address_bytes = [0u8; 20];
-    address_bytes.copy_from_slice(&hash.as_bytes()[0..20]);
-    Address(address_bytes)
-}
-
-pub fn generate_market_treasury_address(market_id: &MarketId) -> Address {
-    domain_address(b"MARKET_TREASURY_ADDRESS", &market_id.0)
-}
-
-pub fn generate_market_author_fee_address(market_id: &MarketId) -> Address {
-    domain_address(b"MARKET_AUTHOR_FEE_ADDRESS", &market_id.0)
-}
-
-pub fn generate_listing_pool_address(period: u32) -> Address {
-    domain_address(b"LISTING_FEE_POOL", &period.to_le_bytes())
 }
 
 /// Deterministic outpoint of a holder's share of a listing fee pool

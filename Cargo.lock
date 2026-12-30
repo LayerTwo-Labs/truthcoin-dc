@@ -2199,7 +2199,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4560,7 +4560,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5631,7 +5631,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6095,7 +6095,7 @@ dependencies = [
  "errno 0.3.14",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6175,7 +6175,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs 1.0.10",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6583,7 +6583,7 @@ version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
- "errno 0.3.14",
+ "errno 0.2.8",
  "libc",
 ]
 
@@ -6980,7 +6980,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7510,7 +7510,6 @@ dependencies = [
  "anyhow",
  "async-lock",
  "bincode",
- "bip32ish",
  "bitcoin",
  "blake3",
  "borsh",
@@ -7528,7 +7527,6 @@ dependencies = [
  "hickory-resolver",
  "jsonrpsee",
  "libes",
- "libm",
  "nalgebra",
  "ndarray",
  "nonempty",
@@ -7675,6 +7673,7 @@ dependencies = [
  "hyper-util",
  "jsonrpsee",
  "libtest-mimic",
+ "rand 0.10.1",
  "rcgen",
  "reserve-port",
  "thiserror 2.0.20",
@@ -7693,6 +7692,8 @@ version = "1.0.1"
 dependencies = [
  "anyhow",
  "bech32",
+ "bincode",
+ "bip32ish",
  "bitcoin",
  "blake3",
  "borsh",
@@ -7701,10 +7702,13 @@ dependencies = [
  "curve25519-dalek 5.1.0",
  "frost-core",
  "frost-ristretto255",
+ "getrandom 0.2.17",
  "hashlink 0.12.2",
  "heed",
  "libes",
+ "libm",
  "merkle-cbt",
+ "ndarray",
  "nonempty",
  "rand 0.10.1",
  "rayon",
